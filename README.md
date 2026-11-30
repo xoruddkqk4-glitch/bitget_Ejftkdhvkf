@@ -545,3 +545,13 @@
 - **검증 결과**:
   - `python -m py_compile bitget_Ejftkdhvkf.py` 로컬 정적 구문 검사 통과 (종료 코드 0)
   - GitHub 원격 저장소 푸시 및 EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포·원격 구문 및 조기폐장 판별 검증 진행
+
+## [2026-12-01 08:38] 업데이트 이력 (Commit ID: PENDING)
+- **수정 내용**:
+  - **구글 시트 로거 원격 명령 큐 및 종료 플러시 안정성 강화 (`sheets_logger.py`)**:
+    - 대시보드 원격 수동 명령 수신 및 결과 보고 기능 추가: `_ingest_pending_commands()`, `_poll_commands_once()`, `_maybe_poll_commands()`, `request_command_poll()`, `pop_commands()`, `ack_command()` (`POLL_COMMANDS`, `ACK_COMMAND` 비차단 처리 및 `cmd_id` 중복 제거)
+    - 워커 및 종료 플러시 개선: `EXIT_FLUSH_SEC` `5.0` → `15.0`초 연장, `_wake_evt` 기반 즉시 깨우기, `_in_flight` 전송 중 항목 추적 및 종료 시 outbox 안전 보관, `flush_outbox()` 메서드 추가
+  - **에이전트 계획서 저장 및 적용 규칙 정비 (`AGENTS.md`, `.agents/rules/rules.md`, `.agents/skills/ask/SKILL.md`, `.agents/skills/apply/SKILL.md`)**:
+    - `/ask` 계획서 저장 경로를 `.plan/YYYY-MM-DD_HHmm_<주제>.md`로 표준화하고 `/apply` 최신 계획서 참조 경로를 동일하게 동기화
+- **검증 결과**:
+  - `python -m py_compile sheets_logger.py` 정적 구문 검사 통과 (종료 코드 0)
