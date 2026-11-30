@@ -546,7 +546,7 @@
   - `python -m py_compile bitget_Ejftkdhvkf.py` 로컬 정적 구문 검사 통과 (종료 코드 0)
   - GitHub 원격 저장소 푸시 및 EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포·원격 구문 및 조기폐장 판별 검증 진행
 
-## [2026-12-01 08:38] 업데이트 이력 (Commit ID: PENDING)
+## [2026-12-01 08:38] 업데이트 이력 (Commit ID: 90e2405)
 - **수정 내용**:
   - **구글 시트 로거 원격 명령 큐 및 종료 플러시 안정성 강화 (`sheets_logger.py`)**:
     - 대시보드 원격 수동 명령 수신 및 결과 보고 기능 추가: `_ingest_pending_commands()`, `_poll_commands_once()`, `_maybe_poll_commands()`, `request_command_poll()`, `pop_commands()`, `ack_command()` (`POLL_COMMANDS`, `ACK_COMMAND` 비차단 처리 및 `cmd_id` 중복 제거)
