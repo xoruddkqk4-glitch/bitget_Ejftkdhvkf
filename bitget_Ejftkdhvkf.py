@@ -583,6 +583,24 @@ def _clean_dummy_reason(val) -> str:
         return ""
     return s
 
+def get_crash_dummy_max_streak() -> int:
+    """연속 급락 더미 최대 횟수를 반환합니다. (0 이하 설정 시 0 = 무제한 모드)"""
+    try:
+        val = int(CRASH_DUMMY_MAX_STREAK or 0)
+    except Exception:
+        val = 0
+    return val if val > 0 else 0
+
+
+def format_crash_streak(streak, max_streak=None, compact=True) -> str:
+    """급락 더미 진행 상태를 '1/∞', '1/2' 또는 '1회(무제한)' 형식으로 포맷합니다."""
+    s = max(0, int(streak or 0))
+    m = get_crash_dummy_max_streak() if max_streak is None else (int(max_streak) if int(max_streak or 0) > 0 else 0)
+    if m <= 0:
+        return f"{s}/∞" if compact else f"{s}회 진행 중 (무제한 모드)"
+    return f"{s}/{m}" if compact else f"{s}/{m} 진행 중"
+
+
 def _infer_crash_dummy_streak_from_df(stock_data) -> int:
     """상태 JSON에 crash_dummy_streak 키가 유실된 경우 엑셀 매매기록에서 안전하게 역추적합니다."""
     if stock_data is None or stock_data.empty or "더미사유" not in stock_data.columns:
@@ -610,7 +628,7 @@ def _infer_crash_dummy_streak_from_df(stock_data) -> int:
                 latest_normal_sell_date = s_dt
 
     streak = 0
-    max_s = max(1, int(CRASH_DUMMY_MAX_STREAK))
+    max_s = get_crash_dummy_max_streak()
     for _, row in stock_data.iloc[::-1].iterrows():
         is_dum = _to_bool_safe(row.get("더미여부", False))
         d_reason = _clean_dummy_reason(row.get("더미사유", ""))
@@ -620,11 +638,11 @@ def _infer_crash_dummy_streak_from_df(stock_data) -> int:
             if latest_normal_sell_date and b_dt and latest_normal_sell_date >= b_dt:
                 break
             streak += 1
-            if streak >= max_s:
+            if max_s > 0 and streak >= max_s:
                 break
         else:
             break
-    return min(max_s, streak)
+    return min(max_s, streak) if max_s > 0 else max(0, streak)
 
 def get_crash_dummy_streak(stock_code) -> int:
     state = load_round_state()
@@ -633,12 +651,15 @@ def get_crash_dummy_streak(stock_code) -> int:
         val = int(raw or 0)
     except Exception:
         val = 0
-    max_s = max(1, int(CRASH_DUMMY_MAX_STREAK))
-    return max(0, min(max_s, val))
+    max_s = get_crash_dummy_max_streak()
+    if max_s > 0:
+        return max(0, min(max_s, val))
+    return max(0, val)
 
 def set_crash_dummy_streak(stock_code, streak, reason="") -> int:
-    max_s = max(1, int(CRASH_DUMMY_MAX_STREAK))
-    new_val = max(0, min(max_s, int(streak or 0)))
+    max_s = get_crash_dummy_max_streak()
+    raw_val = max(0, int(streak or 0))
+    new_val = min(max_s, raw_val) if max_s > 0 else raw_val
     state = load_round_state()
     stock_dict = state.setdefault(stock_code, {})
     stock_dict.setdefault("offset_pool_usdt", 0.0)
@@ -654,7 +675,9 @@ def set_crash_dummy_streak(stock_code, streak, reason="") -> int:
         stock_dict["crash_dummy_last_note"] = str(reason)
     save_round_state(state)
     if prev_val != new_val:
-        print(f"[급락더미 카운터] {stock_code}: {prev_val}/{max_s} -> {new_val}/{max_s}" + (f" ({reason})" if reason else ""))
+        prev_lbl = format_crash_streak(prev_val, max_s, compact=True)
+        new_lbl = format_crash_streak(new_val, max_s, compact=True)
+        print(f"[급락더미 카운터] {stock_code}: {prev_lbl} -> {new_lbl}" + (f" ({reason})" if reason else ""))
     return new_val
 
 def sync_round_state_from_excel(df, stock_code):
@@ -672,10 +695,11 @@ def sync_round_state_from_excel(df, stock_code):
 
     if df is not None and not df.empty and "종목" in df.columns:
         stock_data = df[df["종목"] == stock_code]
-        max_s = max(1, int(CRASH_DUMMY_MAX_STREAK))
+        max_s = get_crash_dummy_max_streak()
         if has_saved_streak:
             try:
-                stock_dict["crash_dummy_streak"] = max(0, min(max_s, int(stock_dict.get("crash_dummy_streak", 0) or 0)))
+                cur_val = max(0, int(stock_dict.get("crash_dummy_streak", 0) or 0))
+                stock_dict["crash_dummy_streak"] = min(max_s, cur_val) if max_s > 0 else cur_val
             except Exception:
                 stock_dict["crash_dummy_streak"] = 0
         else:
@@ -964,6 +988,8 @@ IGNORE_MARKET_OPEN = True
 # ✅ 전략 설정
 # =========================
 BUY_DROP_PCT = 0.015
+BUY_DAILY_DIRECTION_FILTER = True       # V3 동일: 전일 종가 대비 하락(daily_change < 0%) 필수 필터 (갭상승 후 음봉 차단)
+BUY_PREV_CLOSE_DROP_PCT = 0.030         # V3 동일: 전일 종가 대비 -3.0% 이하 하락 시 매수 허용 (0 이하 설정 시 비활성)
 SELL_PROFIT_PCT = 0.025
 
 MAX_HOLD_DAYS_NORMAL = 40
@@ -982,20 +1008,22 @@ MIN_OFFSET_ORDER_USDT = 10.0            # 부분 상계 주문 1회 최소 실�
 MIN_REMAINING_DUST_USDT = 6.0           # 부분 상계 후 최소 잔여 평가금액 (자투리 미청산 방지)
 
 # =========================
-# ✅ 선물 계좌 보호용 매수 브레이크 설정
+# ✅ 선물 계좌 보호용 매수 브레이크 설정 (급락 더미는 브레이크 카운트에서 제외)
 # =========================
-MAX_ACTIVE_ROUNDS = 15                  # 최대 동시 보유 허용 차수 (초과 시 신규 매수 보류)
-HEAVY_HOLD_ROUND_THRESHOLD = 10         # 다차수 과부하 기준 (10개 이상 보유 시 매수 하락 기준 강화)
+MAX_ACTIVE_ROUNDS = 15                  # 최대 동시 보유 허용 차수 (실매수 + 잔고부족 더미 기준, 초과 시 신규 매수 보류)
+HEAVY_HOLD_ROUND_THRESHOLD = 10         # 다차수 과부하 기준 (실매수 + 잔고부족 더미 10개 이상 보유 시 매수 기준 강화)
 HEAVY_HOLD_BUY_DROP_PCT = 0.030         # 다차수 과부하 구간 시가 대비 하락 매수 기준 (-3.0%)
+HEAVY_HOLD_PREV_CLOSE_BUY_DROP_PCT = 0.045  # 다차수 과부하 구간 전일 종가 대비 하락 매수 기준 (-4.5%)
 
 # =========================
-# ✅ 급락률 트리거 기반 2회 전략적 더미 매수 설정 (방안 A - 방식 2: 당일 즉시 판정)
-#   - ENABLE_CRASH_DUMMY_BUY = True  : 급락 발생 시 최대 2회(1/2, 2/2) 전략적 더미 매수 적용 (기본값)
-#                                      (2번째 신호 당일 급락 지속 시 2/2 더미, 일반 하락 진정 시 즉시 실매수 전환)
+# ✅ 급락률 트리거 기반 전략적 더미 매수 설정 (방안 A - 방식 2: 당일 즉시 판정)
+#   - ENABLE_CRASH_DUMMY_BUY = True  : 급락 발생 시 전략적 더미 매수 적용 (기본값)
+#                                      (다음 신호 당일 급락 지속 시 추가 더미, 일반 하락 진정 시 즉시 실매수 전환)
+#   - CRASH_DUMMY_MAX_STREAK = 0     : 0 이하 설정 시 무제한 방어(진정될 때까지 계속 더미), 양수 N 설정 시 최대 N회 제한
 #   - ENABLE_CRASH_DUMMY_BUY = False : 전략적 급락 더미 매수 비활성화 (기존 매수 동작과 100% 동일)
 # =========================
 ENABLE_CRASH_DUMMY_BUY = True           # ★ 사용자 설정 토글 (True: 사용 / False: 미사용)
-CRASH_DUMMY_MAX_STREAK = 2              # 연속 급락 시 전략적 더미 최대 횟수 (1/2, 2/2 소진 후 3번째 신호는 실매수)
+CRASH_DUMMY_MAX_STREAK = 0              # 연속 급락 시 전략적 더미 최대 횟수 (0 이하: 무제한, 양수 N: 최대 N회 후 실매수)
 CRASH_OPEN_DROP_PCT = 0.050             # 급락 기준 ①: 당일 시가 대비 -5.0% 이상 하락 (0 이하 설정 시 비활성)
 CRASH_PREV_CLOSE_DROP_PCT = 0.060       # 급락 기준 ②: 전일 종가 대비 -6.0% 이상 하락 (갭하락 포착용, 0 이하 설정 시 비활성)
 CRASH_DUMMY_SKIP_ON_HIGH_DROP = False   # True 시 40일 고점대비 -40% 대폭락 구간에서는 급락 더미 생략 후 즉시 실매수
@@ -1608,18 +1636,63 @@ def 과거_고점찾기(stock_code, ohlcv=None):
     return highest_price
 
 
+def count_active_round_breakdown(active_rows) -> dict:
+    """
+    미매도 보유 차수를 실매수 / 잔고부족 더미 / 급락 더미로 분류합니다.
+    - 전략적 급락 더미(더미여부=True & 더미사유가 '급락더미'로 시작)는 브레이크 카운트에서 제외합니다.
+    - brake_cnt = real_cnt + funds_dummy_cnt
+    """
+    if active_rows is None or active_rows.empty:
+        return {
+            "total_cnt": 0,
+            "real_cnt": 0,
+            "dummy_cnt": 0,
+            "funds_dummy_cnt": 0,
+            "crash_dummy_cnt": 0,
+            "brake_cnt": 0,
+        }
+
+    total_cnt = len(active_rows)
+    has_dummy_col = "더미여부" in active_rows.columns
+    has_reason_col = "더미사유" in active_rows.columns
+
+    real_cnt = 0
+    funds_dummy_cnt = 0
+    crash_dummy_cnt = 0
+
+    for _, row in active_rows.iterrows():
+        is_dum = _to_bool_safe(row.get("더미여부", False)) if has_dummy_col else False
+        if not is_dum:
+            real_cnt += 1
+        else:
+            d_reason = _clean_dummy_reason(row.get("더미사유", "")) if has_reason_col else ""
+            if d_reason.startswith("급락더미"):
+                crash_dummy_cnt += 1
+            else:
+                funds_dummy_cnt += 1
+
+    return {
+        "total_cnt": total_cnt,
+        "real_cnt": real_cnt,
+        "dummy_cnt": funds_dummy_cnt + crash_dummy_cnt,
+        "funds_dummy_cnt": funds_dummy_cnt,
+        "crash_dummy_cnt": crash_dummy_cnt,
+        "brake_cnt": real_cnt + funds_dummy_cnt,
+    }
+
+
 def 가능다음차수(stock_data):
     """
     빈 차수 없이 1~N차 앞당김 + 맨 뒤 차수 추가 방식:
-    - 기존 미매도 보유 차수들이 1~N차로 빈칸 없이 채워지므로,
-      신규 매수 차수는 항상 미매도 보유 개수 + 1 (보유 0개일 때 1차, 3개 보유 중일 때 4차)
+    - 브레이크 카운트(실매수 + 잔고부족 더미, 급락 더미 제외)가 MAX_ACTIVE_ROUNDS 미만이면
+      전체 미매도 차수 + 1(total_cnt + 1)을 반환하여 차수 번호 중복을 방지합니다.
     """
     if stock_data is None or stock_data.empty:
         return 1
     active_rows = stock_data[stock_data["매도가"].isna()]
-    active_cnt = len(active_rows)
-    if active_cnt < MAX_ACTIVE_ROUNDS:
-        return active_cnt + 1
+    breakdown = count_active_round_breakdown(active_rows)
+    if breakdown["brake_cnt"] < MAX_ACTIVE_ROUNDS:
+        return breakdown["total_cnt"] + 1
     return None
 
 
@@ -1707,6 +1780,90 @@ def evaluate_crash_trigger(open_price, current_price, prev_close=None):
         reason_str = f"급락 기준 미달 (시가대비 {-open_drop_pct:+.2f}%{prev_part})"
 
     return is_crash, reason_str, open_drop_pct, prev_drop_pct
+
+
+def evaluate_buy_condition(
+    open_price,
+    current_price,
+    prev_close=None,
+    open_drop_pct=BUY_DROP_PCT,
+    prev_close_drop_pct=BUY_PREV_CLOSE_DROP_PCT,
+    direction_filter=BUY_DAILY_DIRECTION_FILTER,
+) -> dict:
+    """
+    V3 전략(StrategyALong.check_entry_signal)과 동일한 1차 매수 조건 판정기:
+    1) (direction_filter=True & prev_close 유효 시 필수) 전일 종가 대비 하락(현재가 < 전일 종가)
+    2) OR 조건:
+       - 조건 ①: 당일 음봉 <= -open_drop_pct (현재가 <= 시가 × (1 - open_drop_pct))
+       - 조건 ②: 전일 종가 대비 <= -prev_close_drop_pct (현재가 <= 전일 종가 × (1 - prev_close_drop_pct))
+    """
+    open_f = float(open_price) if (open_price is not None and not _값이_비정상(open_price)) else 0.0
+    curr_f = float(current_price) if (current_price is not None and not _값이_비정상(current_price)) else 0.0
+    prev_f = float(prev_close) if (prev_close is not None and not _값이_비정상(prev_close)) else 0.0
+
+    open_thr = _norm_pct_ratio(open_drop_pct)
+    prev_thr = _norm_pct_ratio(prev_close_drop_pct)
+
+    open_target = (open_f * (1.0 - open_thr)) if (open_f > 0.0 and open_thr > 0.0) else (open_f if open_f > 0.0 else None)
+    prev_close_target = (prev_f * (1.0 - prev_thr)) if (prev_f > 0.0 and prev_thr > 0.0) else None
+
+    open_change_pct = (((curr_f - open_f) / open_f) * 100.0) if (open_f > 0.0 and curr_f > 0.0) else 0.0
+    daily_change_pct = (((curr_f - prev_f) / prev_f) * 100.0) if (prev_f > 0.0 and curr_f > 0.0) else None
+
+    hit_open = bool(open_f > 0.0 and curr_f > 0.0 and curr_f <= open_f * (1.0 - open_thr))
+    hit_prev_close = bool(prev_f > 0.0 and curr_f > 0.0 and prev_thr > 0.0 and curr_f <= prev_f * (1.0 - prev_thr))
+
+    blocked_by_direction = bool(direction_filter and prev_f > 0.0 and curr_f >= prev_f)
+
+    if blocked_by_direction:
+        is_met = False
+    else:
+        is_met = bool(hit_open or hit_prev_close)
+
+    formula_parts = [f"현재가 ≤ 시가×{(1.0 - open_thr):.3f}"]
+    if prev_thr > 0.0:
+        formula_parts.append(f"전일종가×{(1.0 - prev_thr):.3f}")
+    or_expr = " OR ".join(formula_parts)
+    if direction_filter and prev_f > 0.0:
+        condition_formula = f"전일비 < 0% & ({or_expr})"
+    else:
+        condition_formula = or_expr
+
+    if blocked_by_direction:
+        ignored_note = f", 당일음봉 {open_change_pct:+.2f}% 무시" if hit_open else ""
+        reason_summary = f"전일비 상승/보합으로 매수 차단(전일비 {daily_change_pct:+.2f}% >= 0.0%{ignored_note})"
+    elif is_met:
+        if hit_open and hit_prev_close:
+            reason_summary = (
+                f"당일 음봉({open_change_pct:+.2f}% ≤ -{open_thr*100:.1f}%) & "
+                f"전일비 급락({daily_change_pct:+.2f}% ≤ -{prev_thr*100:.1f}%) 동시 충족"
+            )
+        elif hit_open:
+            daily_note = f", 전일비 {daily_change_pct:+.2f}%" if daily_change_pct is not None else ""
+            reason_summary = f"당일 음봉 충족({open_change_pct:+.2f}% ≤ -{open_thr*100:.1f}%{daily_note})"
+        else:
+            reason_summary = f"전일비 하락 충족({daily_change_pct:+.2f}% ≤ -{prev_thr*100:.1f}%, 시가대비 {open_change_pct:+.2f}%)"
+    else:
+        if daily_change_pct is not None and prev_thr > 0.0:
+            reason_summary = (
+                f"당일 음봉 미달({open_change_pct:+.2f}% > -{open_thr*100:.1f}%) & "
+                f"전일비 하락 미달({daily_change_pct:+.2f}% > -{prev_thr*100:.1f}%)"
+            )
+        else:
+            reason_summary = f"당일 음봉 미달({open_change_pct:+.2f}% > -{open_thr*100:.1f}%)"
+
+    return {
+        "is_met": is_met,
+        "blocked_by_direction": blocked_by_direction,
+        "hit_open": hit_open,
+        "hit_prev_close": hit_prev_close,
+        "open_target": open_target,
+        "prev_close_target": prev_close_target,
+        "open_change_pct": open_change_pct,
+        "daily_change_pct": daily_change_pct,
+        "condition_formula": condition_formula,
+        "reason_summary": reason_summary,
+    }
 
 
 # =========================
@@ -2778,7 +2935,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
         if ENABLE_CRASH_DUMMY_BUY:
             cur_crash_s = get_crash_dummy_streak(stock_code)
             if cur_crash_s > 0:
-                pool_footer += f"\n🛡️ 급락 더미 방어 상태: {cur_crash_s}/{int(CRASH_DUMMY_MAX_STREAK)} 진행 중"
+                pool_footer += f"\n🛡️ 급락 더미 방어 상태: {format_crash_streak(cur_crash_s, compact=False)}"
         rounds_detail_str = ("\n🎯 차수별 매도 기준가:\n" + "\n".join(rounds_detail_lines) + pool_footer) if rounds_detail_lines else pool_footer
 
         # 1) 매일 1회 일일 매수 점검 턴 (평일 15:51 ET [썸머타임 자동 반영] 또는 force_buy):
@@ -2839,6 +2996,13 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
         rescue_cnt = sum(1 for r in latest_rounds.values() if r.get("rescue_mode") and not r.get("is_dummy"))
         real_rounds_cnt = sum(1 for r in latest_rounds.values() if not r.get("is_dummy"))
         dummy_rounds_cnt = sum(1 for r in latest_rounds.values() if r.get("is_dummy"))
+        crash_dummy_rounds_cnt = sum(
+            1 for r in latest_rounds.values()
+            if r.get("is_dummy") and _clean_dummy_reason(r.get("dummy_reason", "")).startswith("급락더미")
+        )
+        funds_dummy_rounds_cnt = max(0, int(dummy_rounds_cnt) - int(crash_dummy_rounds_cnt))
+        brake_rounds_cnt = int(real_rounds_cnt) + int(funds_dummy_rounds_cnt)
+        max_crash_s = get_crash_dummy_max_streak()
         if ma_status is None:
             is_ma5_broken, prev_close_4h, ma5_4h = get_trend_ma_status(exchange, symbol)
         else:
@@ -2851,9 +3015,13 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
             "rescue_rounds_cnt": int(rescue_cnt),
             "real_rounds_cnt": int(real_rounds_cnt),
             "dummy_rounds_cnt": int(dummy_rounds_cnt),
+            "funds_dummy_rounds_cnt": int(funds_dummy_rounds_cnt),
+            "crash_dummy_rounds_cnt": int(crash_dummy_rounds_cnt),
+            "brake_rounds_cnt": int(brake_rounds_cnt),
             "enable_crash_dummy_buy": bool(ENABLE_CRASH_DUMMY_BUY),
             "crash_dummy_streak": int(get_crash_dummy_streak(stock_code)),
-            "crash_dummy_max": int(CRASH_DUMMY_MAX_STREAK),
+            "crash_dummy_max": int(max_crash_s),
+            "crash_dummy_unlimited": bool(max_crash_s == 0),
             "trend_riding": {
                 "active": bool(prev_close_4h > 0 and not is_ma5_broken),
                 "stage2_active": bool(has_stage2_now),
@@ -2943,8 +3111,9 @@ def _record_dummy_buy(
     precomputed_amount=None,
     dummy_kind="FUNDS",
     crash_seq=0,
-    crash_max=2,
+    crash_max=0,
     prev_close=None,
+    buy_reason_str=None,
 ):
     if precomputed_price is not None and float(precomputed_price) > 0:
         dummy_price = float(precomputed_price)
@@ -2960,7 +3129,9 @@ def _record_dummy_buy(
         dummy_qty = _safe_dummy_amount(exchange, symbol, adjusted_investment, dummy_price)
 
     is_crash_dummy = (str(dummy_kind).upper() == "CRASH")
-    dummy_reason_str = f"급락더미({int(crash_seq)}/{int(crash_max)})" if is_crash_dummy else "잔고부족"
+    crash_max_norm = int(crash_max) if int(crash_max or 0) > 0 else 0
+    crash_label = format_crash_streak(crash_seq, crash_max_norm, compact=True)
+    dummy_reason_str = f"급락더미({crash_label})" if is_crash_dummy else "잔고부족"
 
     매수기록(
         stock_code,
@@ -2977,22 +3148,29 @@ def _record_dummy_buy(
         drop_rate = (highest_price - current_price) / highest_price * 100.0
 
     invest_suffix = f" → 증액({HIGH_DROP_INVEST_MULTIPLIER:.1f}배) 적용" if high_drop_condition else ""
+    cond_desc = buy_reason_str if buy_reason_str else f"현재가 ≤ 시가×{(1.0-effective_buy_drop_pct):.3f}"
+    prev_str = f" | 📅 전일종가: {float(prev_close):.2f}" if (prev_close is not None and float(prev_close) > 0) else ""
+
     if is_crash_dummy:
-        prev_str = f" | 📅 전일종가: {float(prev_close):.2f}" if (prev_close is not None and float(prev_close) > 0) else ""
-        if int(crash_seq) < int(crash_max):
+        if crash_max_norm <= 0:
             next_guide = (
-                f"💡 [방식 2 안내] 다음 매수 신호 당일에도 급락 조건 충족 시 {int(crash_seq)+1}/{int(crash_max)}차 더미로 방어하며, "
+                f"💡 [방식 2 안내] 무제한 급락 방어 모드 적용 중입니다. "
+                f"다음 매수 신호 당일에도 급락 지속 시 추가 더미로 방어하며, 급락이 진정된 일반 하락 시 즉시 실매수로 전환합니다."
+            )
+        elif int(crash_seq) < crash_max_norm:
+            next_guide = (
+                f"💡 [방식 2 안내] 다음 매수 신호 당일에도 급락 조건 충족 시 {int(crash_seq)+1}/{crash_max_norm}차 더미로 방어하며, "
                 f"급락이 진정된 일반 하락 시에는 즉시 실매수로 전환합니다."
             )
         else:
             next_guide = (
-                f"💡 [방식 2 안내] 전략적 급락 더미 {int(crash_max)}/{int(crash_max)}회 방어를 완료했습니다. "
-                f"다음(3번째) 매수 신호부터는 실매수를 정상 재개합니다."
+                f"💡 [방식 2 안내] 전략적 급락 더미 {crash_max_norm}/{crash_max_norm}회 방어를 완료했습니다. "
+                f"다음 매수 신호부터는 실매수를 정상 재개합니다."
             )
         msg = (
-            f"👻🛡️ [급락 방어 → 전략적 더미 매수 ({int(crash_seq)}/{int(crash_max)})] 떨사오팔 {stock_code} {next_round}차(더미)\n"
+            f"👻🛡️ [급락 방어 → 전략적 더미 매수 ({crash_label})] 떨사오팔 {stock_code} {next_round}차(더미)\n"
             f"🔹 급락 사유: {shortage_reason}\n"
-            f"🔹 매수 조건: 현재가 ≤ 시가×{(1.0-effective_buy_drop_pct):.3f}"
+            f"🔹 매수 조건: {cond_desc}"
             f"{' + 고점 대비 하락조건 충족' if high_drop_condition else ''}{heavy_hold_note}\n"
             f"📈 시가(LS): {open_price:.2f}{prev_str} | 💲 현재가(LS): {current_price:.2f} | 📉 가상 매수가(Bitget): {dummy_price:.4f}\n"
             f"💵 기준 투자금(가상): {invest_money}{invest_suffix}\n"
@@ -3000,9 +3178,9 @@ def _record_dummy_buy(
             f"📅 매수일: {datetime.now(KST).strftime('%Y-%m-%d')}\n"
             f"📊 고점 대비 낙폭률(LS): {drop_rate:.2f}%\n"
             f"{next_guide}\n"
-            f"👻 실제 Bitget 주문은 나가지 않았으며, 실제 투자금·손익차트·구제적립금에는 반영되지 않고 매매 원리만 동일 적용됩니다."
+            f"👻 실제 Bitget 주문은 나가지 않았으며, 실제 투자금·손익차트·구제적립금·브레이크 카운트(10/15개)에는 반영되지 않습니다."
         )
-        sheet_note = f"[더미 매수|급락방어 {int(crash_seq)}/{int(crash_max)}] {shortage_reason} (고점낙폭 {drop_rate:.2f}%)"
+        sheet_note = f"[더미 매수|급락방어 {crash_label}] {shortage_reason} (고점낙폭 {drop_rate:.2f}%)"
     else:
         bal_line = (
             f"💰 가용 잔고: {available_usdt:.2f} USDT (필요 약 {adjusted_investment:.1f} USDT)\n"
@@ -3012,10 +3190,10 @@ def _record_dummy_buy(
         msg = (
             f"👻 [보유금 부족 → 더미 매수 기록] 떨사오팔 {stock_code} {next_round}차(더미)\n"
             f"🔹 사유: {shortage_reason}\n"
-            f"🔹 매수 조건: 현재가 ≤ 시가×{(1.0-effective_buy_drop_pct):.3f}"
+            f"🔹 매수 조건: {cond_desc}"
             f"{' + 고점 대비 하락조건 충족' if high_drop_condition else ''}{heavy_hold_note}\n"
             f"{bal_line}"
-            f"📈 시가(LS): {open_price:.2f} | 💲 현재가(LS): {current_price:.2f} | 📉 가상 매수가(Bitget): {dummy_price:.4f}\n"
+            f"📈 시가(LS): {open_price:.2f}{prev_str} | 💲 현재가(LS): {current_price:.2f} | 📉 가상 매수가(Bitget): {dummy_price:.4f}\n"
             f"💵 기준 투자금(가상): {invest_money}{invest_suffix}\n"
             f"📊 가상 수량: {dummy_qty}주\n"
             f"📅 매수일: {datetime.now(KST).strftime('%Y-%m-%d')}\n"
@@ -3058,29 +3236,39 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
             return False
 
     active_rows = stock_data[stock_data["매도가"].isna()] if not stock_data.empty else pd.DataFrame()
-    active_cnt = len(active_rows)
-    if not active_rows.empty and "더미여부" in active_rows.columns:
-        _act_dum_mask = active_rows["더미여부"].apply(_to_bool_safe)
-        dummy_cnt = int(_act_dum_mask.sum())
-        real_cnt = int((~_act_dum_mask).sum())
-    else:
-        dummy_cnt = 0
-        real_cnt = active_cnt
+    breakdown = count_active_round_breakdown(active_rows)
+    active_cnt = breakdown["total_cnt"]
+    real_cnt = breakdown["real_cnt"]
+    dummy_cnt = breakdown["dummy_cnt"]
+    funds_dummy_cnt = breakdown["funds_dummy_cnt"]
+    crash_dummy_cnt = breakdown["crash_dummy_cnt"]
+    brake_cnt = breakdown["brake_cnt"]
+
     next_round = 가능다음차수(stock_data) if not stock_data.empty else 1
     if next_round is None:
-        hold_breakdown = f" (실매수 {real_cnt}개 / 더미 {dummy_cnt}개)" if dummy_cnt > 0 else ""
+        hold_parts = [f"실매수 {real_cnt}개"]
+        if funds_dummy_cnt > 0:
+            hold_parts.append(f"잔고더미 {funds_dummy_cnt}개")
+        if crash_dummy_cnt > 0:
+            hold_parts.append(f"급락더미 {crash_dummy_cnt}개[브레이크 제외]")
+        hold_breakdown = f" ({' / '.join(hold_parts)})" if (dummy_cnt > 0) else ""
         msg = (
             f"⏸️ [최대 보유 차수 제한] {stock_code} 매수 보류\n"
-            f"🔹 사유: 현재 미매도 보유 차수({active_cnt}개{hold_breakdown})가 상한({MAX_ACTIVE_ROUNDS}개)에 도달했습니다.\n"
+            f"🔹 사유: 브레이크 기준 보유 차수({brake_cnt}개 / 전체 {active_cnt}개{hold_breakdown})가 상한({MAX_ACTIVE_ROUNDS}개)에 도달했습니다.\n"
             f"💡 기존 차수 익절 또는 구제 상계 완결로 보유 차수가 줄어들면 자동 매수를 재개합니다."
         )
         telegram_alert.SendMessage(msg)
-        print(f"⏸️ [매수 보류 - 최대 차수 상한] 보유 {active_cnt}개 >= {MAX_ACTIVE_ROUNDS}개")
+        print(f"⏸️ [매수 보류 - 최대 차수 상한] 브레이크 {brake_cnt}개 (전체 {active_cnt}개) >= {MAX_ACTIVE_ROUNDS}개")
         return False
 
-    is_heavy_hold = active_cnt >= HEAVY_HOLD_ROUND_THRESHOLD
+    is_heavy_hold = brake_cnt >= HEAVY_HOLD_ROUND_THRESHOLD
     effective_buy_drop_pct = HEAVY_HOLD_BUY_DROP_PCT if is_heavy_hold else BUY_DROP_PCT
-    heavy_hold_note = f" [과부하 방어: 보유 {active_cnt}개 → -{effective_buy_drop_pct*100:.1f}% 강화]" if is_heavy_hold else ""
+    effective_prev_close_buy_drop_pct = HEAVY_HOLD_PREV_CLOSE_BUY_DROP_PCT if is_heavy_hold else BUY_PREV_CLOSE_DROP_PCT
+    heavy_hold_note = (
+        f" [과부하 방어: 브레이크 {brake_cnt}개 → 시가 -{effective_buy_drop_pct*100:.1f}% / 전일비 -{effective_prev_close_buy_drop_pct*100:.1f}% 강화]"
+        if is_heavy_hold
+        else ""
+    )
 
     invest_money = 투자금시트_초기화_및_불러오기(stock_code, default_invest_money)
 
@@ -3094,20 +3282,31 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
     highest_price = 과거_고점찾기(stock_code, ohlcv)
     high_drop_condition = (highest_price - current_price) / highest_price >= HIGH_DROP_THRESHOLD if highest_price else False
     cur_crash_streak = get_crash_dummy_streak(stock_code)
-    max_crash_streak = max(1, int(CRASH_DUMMY_MAX_STREAK))
+    max_crash_streak = get_crash_dummy_max_streak()
+    under_crash_limit = (max_crash_streak == 0) or (cur_crash_streak < max_crash_streak)
 
-    if current_price <= open_price * (1.0 - effective_buy_drop_pct):
+    buy_eval = evaluate_buy_condition(
+        open_price=open_price,
+        current_price=current_price,
+        prev_close=prev_close,
+        open_drop_pct=effective_buy_drop_pct,
+        prev_close_drop_pct=effective_prev_close_buy_drop_pct,
+        direction_filter=BUY_DAILY_DIRECTION_FILTER,
+    )
+
+    if buy_eval["is_met"]:
         adjusted_investment = invest_money * HIGH_DROP_INVEST_MULTIPLIER if high_drop_condition else invest_money
 
-        # ✅ [방안 A - 방식 2] 급락률 트리거 당일 즉시 판정 및 최대 2회 전략적 더미 매수
+        # ✅ [방안 A - 방식 2] 급락률 트리거 당일 즉시 판정 및 전략적 더미 매수 (0 = 무제한, N > 0 = 최대 N회)
         is_crash, crash_reason_str, _, _ = evaluate_crash_trigger(open_price, current_price, prev_close)
         skip_crash_dummy = bool(CRASH_DUMMY_SKIP_ON_HIGH_DROP and high_drop_condition)
-        if ENABLE_CRASH_DUMMY_BUY and (not skip_crash_dummy) and is_crash and cur_crash_streak < max_crash_streak:
+        if ENABLE_CRASH_DUMMY_BUY and (not skip_crash_dummy) and is_crash and under_crash_limit:
             new_streak = cur_crash_streak + 1
+            new_lbl = format_crash_streak(new_streak, max_crash_streak, compact=True)
             print(
-                f"[전략적 급락 더미 매수 ({new_streak}/{max_crash_streak})] {stock_code} {crash_reason_str} -> 실주문 생략 및 더미 차수 기록"
+                f"[전략적 급락 더미 매수 ({new_lbl})] {stock_code} {crash_reason_str} -> 실주문 생략 및 더미 차수 기록"
             )
-            set_crash_dummy_streak(stock_code, new_streak, reason=f"급락더미 {new_streak}/{max_crash_streak} 기록")
+            set_crash_dummy_streak(stock_code, new_streak, reason=f"급락더미 {new_lbl} 기록")
             return _record_dummy_buy(
                 exchange=exchange,
                 symbol=symbol,
@@ -3127,14 +3326,16 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
                 crash_seq=new_streak,
                 crash_max=max_crash_streak,
                 prev_close=prev_close,
+                buy_reason_str=buy_eval["reason_summary"],
             )
 
         crash_resume_note = ""
         if ENABLE_CRASH_DUMMY_BUY and cur_crash_streak > 0:
-            if cur_crash_streak >= max_crash_streak:
-                crash_resume_note = f" [급락더미 {cur_crash_streak}/{max_crash_streak} 소진 완료 → 실매수 재개]"
+            cur_lbl = format_crash_streak(cur_crash_streak, max_crash_streak, compact=True)
+            if max_crash_streak > 0 and cur_crash_streak >= max_crash_streak:
+                crash_resume_note = f" [급락더미 {cur_lbl} 소진 완료 → 실매수 재개]"
             elif not is_crash:
-                crash_resume_note = f" [당일 급락 진정(더미 {cur_crash_streak}/{max_crash_streak} 종료) → 즉시 실매수 전환]"
+                crash_resume_note = f" [당일 급락 진정(더미 {cur_lbl} 종료) → 즉시 실매수 전환]"
 
         # ✅ 보유금(가용 USDT) 사전 점검 → 부족 시 더미 매수 차수 기록
         available_usdt = get_available_usdt(exchange)
@@ -3158,6 +3359,8 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
                 heavy_hold_note=heavy_hold_note,
                 shortage_reason=shortage_msg,
                 available_usdt=available_usdt,
+                prev_close=prev_close,
+                buy_reason_str=buy_eval["reason_summary"],
             )
 
         # ✅ 주문은 Bitget 선물 (USDT ÷ 선물가), 엑셀엔 실체결값 저장(매수가=실체결가)
@@ -3188,6 +3391,8 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
                 available_usdt=available_usdt,
                 precomputed_price=futures_price,
                 precomputed_amount=amount,
+                prev_close=prev_close,
+                buy_reason_str=buy_eval["reason_summary"],
             )
         except ccxt.ExchangeError as e:
             err_str = str(e).lower()
@@ -3212,6 +3417,8 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
                     available_usdt=available_usdt,
                     precomputed_price=futures_price,
                     precomputed_amount=amount,
+                    prev_close=prev_close,
+                    buy_reason_str=buy_eval["reason_summary"],
                 )
             raise
 
@@ -3240,12 +3447,13 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
             drop_rate = (highest_price - current_price) / highest_price * 100.0
 
         invest_suffix = f" → 증액({HIGH_DROP_INVEST_MULTIPLIER:.1f}배) 적용" if high_drop_condition else ""
+        prev_str = f" | 📅 전일종가: {float(prev_close):.2f}" if (prev_close is not None and float(prev_close) > 0) else ""
 
         msg = (
             f"🟢 떨사오팔 일반전략 {stock_code} {next_round}차 매수 실행\n"
-            f"🔹 매수 사유: 현재가 ≤ 시가×{(1.0-effective_buy_drop_pct):.3f}"
+            f"🔹 매수 사유: {buy_eval['reason_summary']}"
             f"{' + 고점 대비 하락조건 충족' if high_drop_condition else ''}{heavy_hold_note}{crash_resume_note}\n"
-            f"📈 시가(LS): {open_price:.2f} | 💲 현재가(LS): {current_price:.2f} | 📉 매수체결가(Bitget): {real_buy_price:.4f}\n"
+            f"📈 시가(LS): {open_price:.2f}{prev_str} | 💲 현재가(LS): {current_price:.2f} | 📉 매수체결가(Bitget): {real_buy_price:.4f}\n"
             f"💵 투자금(종목별, 정수): {invest_money}{invest_suffix}\n"
             f"📊 주문 수량: {buy_amt}주\n"
             f"📅 매수일: {datetime.now(KST).strftime('%Y-%m-%d')}\n"
@@ -3260,33 +3468,41 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
             level=f"{next_round}차",
             price=real_buy_price,
             amount=buy_amt,
-            note=f"떨사 분할 매수 실행{crash_resume_note} (낙폭률 {drop_rate:.2f}%)"
+            note=f"떨사 분할 매수 실행 ({buy_eval['reason_summary']}){crash_resume_note} (낙폭률 {drop_rate:.2f}%)"
         )
         _sync_bot_state_to_sheet(exchange, symbol, stock_code)
 
         return True
 
     else:
-        target_buy_price = open_price * (1.0 - effective_buy_drop_pct)
         price_items = [
             ("📈 시가(LS)", open_price),
             ("💲 현재가(LS)", current_price),
-            ("🎯 기준가", target_buy_price)
         ]
+        if buy_eval["open_target"] is not None:
+            price_items.append(("🎯 기준가①(시가)", buy_eval["open_target"]))
+        if prev_close is not None and prev_close > 0:
+            price_items.append(("📅 전일종가(LS)", float(prev_close)))
+        if buy_eval["prev_close_target"] is not None:
+            price_items.append(("🎯 기준가②(전일종가)", buy_eval["prev_close_target"]))
+
         # 가격 높은 순(내림차순) 정렬
         price_items.sort(key=lambda x: x[1], reverse=True)
         price_lines = "\n".join([f"{label}: {val:.2f}" for label, val in price_items])
+        daily_chg_str = f", 전일비: {buy_eval['daily_change_pct']:+.2f}%" if buy_eval["daily_change_pct"] is not None else ""
+        change_line = f"📊 변동률: 시가대비 {buy_eval['open_change_pct']:+.2f}%{daily_chg_str}"
         crash_status_line = (
-            f"\n🛡️ 급락 더미 방어 상태: {cur_crash_streak}/{max_crash_streak} 진행 중"
+            f"\n🛡️ 급락 더미 방어 상태: {format_crash_streak(cur_crash_streak, max_crash_streak, compact=False)}"
             if (ENABLE_CRASH_DUMMY_BUY and cur_crash_streak > 0)
             else ""
         )
 
         msg = (
             f"⏸️ {stock_code} 매수 보류\n"
-            f"🔹 조건: 현재가 ≤ 시가×{(1.0-effective_buy_drop_pct):.3f}{heavy_hold_note}\n"
+            f"🔹 조건: {buy_eval['condition_formula']}{heavy_hold_note}\n"
             f"{price_lines}\n"
-            f"메모: 떨사오팔 일반 전략 조건 미충족으로 매수하지 않습니다.{crash_status_line}"
+            f"{change_line}\n"
+            f"메모: {buy_eval['reason_summary']} — 매수하지 않습니다.{crash_status_line}"
         )
         telegram_alert.SendMessage(msg)
         return False
