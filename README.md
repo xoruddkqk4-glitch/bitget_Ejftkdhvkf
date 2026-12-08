@@ -54,7 +54,7 @@
 | `HEAVY_HOLD_ROUND_THRESHOLD` | `10` | 매수 기준 강화 모드가 발동되는 보유 차수 기준 (`10개` 이상, **급락 더미 제외**) |
 | `HEAVY_HOLD_BUY_DROP_PCT` | `0.030` | 다차수 과부하 구간 시가 대비 하락 매수 기준 (`-3.0%`) |
 | `ENABLE_CRASH_DUMMY_BUY` | `True` | 급락률 트리거 기반 전략적 더미 매수 활성화 토글 (`True`: 사용 / `False`: 미사용) |
-| `CRASH_DUMMY_MAX_STREAK` | `0` | 연속 급락 시 전략적 더미 최대 횟수 (`0` 이하: **무제한 방어**, 양수 `N`: 최대 N회 후 실매수) |
+| `CRASH_DUMMY_MAX_STREAK` | `2` | 연속 급락 시 전략적 더미 최대 횟수 (`0` 이하: 무제한 방어, 양수 `N`: 최대 N회 후 실매수, **기본값 `2`**) |
 | `CRASH_OPEN_DROP_PCT` | `0.050` | 급락 기준 ①: 당일 시가 대비 하락률 임계치 (`-5.0%`, `0` 이하 비활성) |
 | `CRASH_PREV_CLOSE_DROP_PCT` | `0.060` | 급락 기준 ②: 전일 종가 대비 하락률 임계치 (`-6.0%`, 갭하락 포착용, `0` 이하 비활성) |
 | `CRASH_DUMMY_SKIP_ON_HIGH_DROP` | `False` | `True` 시 40일 고점대비 `-40%` 대폭락 구간에서는 급락 더미 생략 후 즉시 실매수 |
@@ -75,8 +75,8 @@
   - **1단계 (사전 점검) & 2단계 (사후 방어)**: 주문 전 비트겟 선물 가용 USDT 잔고(`get_available_usdt`)가 필요 투자금보다 부족하거나 주문 전송 시 `ccxt.InsufficientFunds`·증거금 부족(`ExchangeError`)이 발생하면, 실주문을 넣지 않고 현재 Bitget 선물가 기준 **더미 매수 차수(`더미여부=True`, `is_dummy=True`)**를 자동 기록하고 텔레그램 및 구글 시트(`is_dummy=True`, `더미 N차`)로 전송합니다.
   - **합산 차수 관리 & 매수 브레이크**: 실매수 + 더미 차수를 합산해 매수가 내림차순 `1~N차`로 통합 정렬하며, 브레이크 카운트(`실매수 + 잔고부족 더미`) `10개` 이상 과부하(`-3.0% / -4.5%`)·`15개` 최대 상한 브레이크를 적용합니다.
   - **매도 원리 동일 적용 & 실제 자금 완전 격리**: 더미 차수도 0~25일 `+2.5%` 분할익절+2단계 추세추종, 26~40일 `+0.2%` 본전 탈출, 41일+ 구제 모드(트랙 A 반등 추세추종·본전 래칫)를 동일 적용하되, Bitget 실주문·`다음투자금`·`손익차트`·실제 구제 적립금(`offset_pool_usdt`)과는 완전히 격리하며, 구글 시트(`[통합_체결원장]`) 전송 시에도 더미 매도의 `fee`·`pnl`을 `0.0`으로 고정합니다.
-- **급락률 트리거 기반 당일 즉시 판정 전략적 더미 매수 (`ENABLE_CRASH_DUMMY_BUY = True`, `CRASH_DUMMY_MAX_STREAK = 0`)**:
-  - **방안 A — 방식 2 (당일 즉시 판정 + 무제한 모드 지원)**: 일일 매수 조건 충족 시 당일 시가 대비 `-5.0%`(`CRASH_OPEN_DROP_PCT`) **OR** 전일 종가 대비 `-6.0%`(`CRASH_PREV_CLOSE_DROP_PCT`) 급락에 해당하면 실주문 없이 전략적 더미 차수로 방어합니다. (`CRASH_DUMMY_MAX_STREAK = 0` 기본 설정 시 진정될 때까지 무제한 `1/∞, 2/∞...` 방어, 양수 `N` 설정 시 최대 `N`회 방어 후 실매수 재개)
+- **급락률 트리거 기반 당일 즉시 판정 전략적 더미 매수 (`ENABLE_CRASH_DUMMY_BUY = True`, `CRASH_DUMMY_MAX_STREAK = 2`)**:
+  - **방안 A — 방식 2 (당일 즉시 판정 + 유한/무제한 모드 지원)**: 일일 매수 조건 충족 시 당일 시가 대비 `-5.0%`(`CRASH_OPEN_DROP_PCT`) **OR** 전일 종가 대비 `-6.0%`(`CRASH_PREV_CLOSE_DROP_PCT`) 급락에 해당하면 실주문 없이 전략적 더미 차수로 방어합니다. (`CRASH_DUMMY_MAX_STREAK = 2` 기본 설정 시 최대 2회 `1/2, 2/2` 방어 후 3번째 신호부터 실매수 재개, `0` 이하 설정 시 진정될 때까지 무제한 `1/∞, 2/∞...` 방어)
   - 급락 더미 상태에서 다음 매수 신호 당일이 일반 하락으로 진정되었으면 추가 더미를 생략하고 **즉시 실매수로 전환**하며, 반등 익절(`NORMAL` / 1차 분할익절) 체결 또는 전량 청산 시 `crash_dummy_streak`는 `0`으로 자동 리셋됩니다. 또한 전략적 급락 더미는 `10개`/`15개` 브레이크 카운트에서 제외됩니다.
 - **미체결 지정가 취소**: 지정가 주문 후 일정 시간 체결되지 않을 시 주문 자동 취소
 
@@ -615,6 +615,7 @@
 - **수정 내용**:
   - `bitget_Ejftkdhvkf.py` (`L1026`): `CRASH_DUMMY_MAX_STREAK = 0` → `CRASH_DUMMY_MAX_STREAK = 2` 변경 (`CRASH_DUMMY_SKIP_ON_HIGH_DROP = False` 유지)
   - `manual_buy.py` (`L104`): `CRASH_DUMMY_MAX_STREAK = 0` → `CRASH_DUMMY_MAX_STREAK = 2` 동기화 (`CRASH_DUMMY_SKIP_ON_HIGH_DROP = False` 유지)
+  - `README.md` 본문 설정 표 및 안전장치 설명 `CRASH_DUMMY_MAX_STREAK = 2` 현행화
 - **검증 결과**:
   - `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 정적 구문 검사 통과 (종료 코드 0)
   - `python manual_buy.py --help` CLI 인자 파싱 통과 (종료 코드 0)
