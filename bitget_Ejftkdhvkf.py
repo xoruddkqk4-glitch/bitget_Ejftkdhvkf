@@ -1023,7 +1023,7 @@ HEAVY_HOLD_PREV_CLOSE_BUY_DROP_PCT = 0.045  # 다차수 과부하 구간 전일 
 #   - ENABLE_CRASH_DUMMY_BUY = False : 전략적 급락 더미 매수 비활성화 (기존 매수 동작과 100% 동일)
 # =========================
 ENABLE_CRASH_DUMMY_BUY = True           # ★ 사용자 설정 토글 (True: 사용 / False: 미사용)
-CRASH_DUMMY_MAX_STREAK = 0              # 연속 급락 시 전략적 더미 최대 횟수 (0 이하: 무제한, 양수 N: 최대 N회 후 실매수)
+CRASH_DUMMY_MAX_STREAK = 2              # 연속 급락 시 전략적 더미 최대 횟수 (0 이하: 무제한, 양수 N: 최대 N회 후 실매수)
 CRASH_OPEN_DROP_PCT = 0.050             # 급락 기준 ①: 당일 시가 대비 -5.0% 이상 하락 (0 이하 설정 시 비활성)
 CRASH_PREV_CLOSE_DROP_PCT = 0.060       # 급락 기준 ②: 전일 종가 대비 -6.0% 이상 하락 (갭하락 포착용, 0 이하 설정 시 비활성)
 CRASH_DUMMY_SKIP_ON_HIGH_DROP = False   # True 시 40일 고점대비 -40% 대폭락 구간에서는 급락 더미 생략 후 즉시 실매수
