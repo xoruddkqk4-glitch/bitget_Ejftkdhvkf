@@ -77,7 +77,7 @@
   - **매도 원리 동일 적용 & 실제 자금 완전 격리**: 더미 차수도 0~25일 `+2.5%` 분할익절+2단계 추세추종, 26~40일 `+0.2%` 본전 탈출, 41일+ 구제 모드(트랙 A 반등 추세추종·본전 래칫)를 동일 적용하되, Bitget 실주문·`다음투자금`·`손익차트`·실제 구제 적립금(`offset_pool_usdt`)과는 완전히 격리하며, 구글 시트(`[통합_체결원장]`) 전송 시에도 더미 매도의 `fee`·`pnl`을 `0.0`으로 고정합니다.
 - **급락률 트리거 기반 당일 즉시 판정 전략적 더미 매수 (`ENABLE_CRASH_DUMMY_BUY = True`, `CRASH_DUMMY_MAX_STREAK = 2`)**:
   - **방안 A — 방식 2 (당일 즉시 판정 + 유한/무제한 모드 지원)**: 일일 매수 조건 충족 시 당일 시가 대비 `-5.0%`(`CRASH_OPEN_DROP_PCT`) **OR** 전일 종가 대비 `-6.0%`(`CRASH_PREV_CLOSE_DROP_PCT`) 급락에 해당하면 실주문 없이 전략적 더미 차수로 방어합니다. (`CRASH_DUMMY_MAX_STREAK = 2` 기본 설정 시 최대 2회 `1/2, 2/2` 방어 후 3번째 신호부터 실매수 재개, `0` 이하 설정 시 진정될 때까지 무제한 `1/∞, 2/∞...` 방어)
-  - 급락 더미 상태에서 다음 매수 신호 당일이 일반 하락으로 진정되었으면 추가 더미를 생략하고 **즉시 실매수로 전환**하며, 반등 익절(`NORMAL` / 1차 분할익절) 체결 또는 전량 청산 시 `crash_dummy_streak`는 `0`으로 자동 리셋됩니다. 또한 전략적 급락 더미는 `10개`/`15개` 브레이크 카운트에서 제외됩니다.
+  - 급락 더미 상태에서 다음 매수 신호 당일이 일반 하락으로 진정되었으면 추가 더미를 생략하고 **즉시 실매수로 전환**합니다. **실매수 계열 체결**(정상 체결, 실매수 차례 잔고부족 더미 대체, 수동 조건/`--force` 매수) 시 사이클 전체를 초기화(`crash_dummy_streak = 0` 및 모든 차수 `crash_cycle_active = False`)하며, 활성 급락 더미 차수가 최초 매도 조건(1차 분할익절·분할 생략 2단계 승격·즉시 전량청산)을 충족할 때만 1회 개별 차감(`2 → 1`)합니다. 실매수 차수나 잔고부족 더미의 단독 익절 시에는 카운터를 건드리지 않으며(전체 보유 차수 0개 완전 청산 시에만 0 정리), 전략적 급락 더미는 `10개`/`15개` 브레이크 카운트에서 제외됩니다.
 - **미체결 지정가 취소**: 지정가 주문 후 일정 시간 체결되지 않을 시 주문 자동 취소
 
 ---
@@ -631,3 +631,25 @@
   - `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 로컬 정적 구문 검사 통과 (종료 코드 0)
   - `python manual_buy.py --help` CLI 인자 파싱 통과 (종료 코드 0)
   - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 파일 배포 및 원격 구문·실행 로그 점검 완료
+
+## [2026-12-09 12:23] 업데이트 이력 (Commit ID: PENDING)
+- **요청 사항**:
+  - 급락 더미 카운터 초기화 로직을 일괄 리셋(`2 → 0`)에서 **활성 급락 더미 개별 차감(`2 → 1`) + 실매수 체결 시 사이클 전체 초기화** 방식으로 개선 요청 (`/ask` 계획서 작성·점검 후 `/apply A반영` 적용)
+  - 확정 정책: 최초 매도 조건 충족 시점(1차 분할익절 / 분할 생략 2단계 승격 / 즉시 전량청산)에 `streak` 1회만 차감 및 `crash_cycle_active = False` 잠금, 실매수·잔고부족 더미 단독 익절 시 카운터 미변경, 수동 강제(`--force`) 실매수 시에도 사이클 초기화(결정 A)
+- **수정 내용**:
+  - **급락 더미 사이클 상태 관리 및 자가보정 (`bitget_Ejftkdhvkf.py`)**:
+    - `_is_crash_dummy_reason()`, `_is_active_crash_dummy_round()`, `count_active_crash_cycle_rounds()`, `decrement_crash_dummy_streak()`, `reset_crash_dummy_cycle()` 신설
+    - `rounds` 차수별 `crash_cycle_active` 플래그 도입(`update_round_stage()`, `매수기록()`, `_record_dummy_buy()`)으로 이전 사이클 미매도 더미와 현재 사이클 완전 격리
+    - `sync_round_state_from_excel()`에 구버전 JSON(`crash_cycle_active` 미존재) 자동 이관(매수일 최신순 → 저가순) 및 불변식(`streak == min(max, 활성 급락더미 수)`) 자가 보정 추가
+    - `_infer_crash_dummy_streak_from_df()`를 실매수·잔고부족 더미 경계 기준 미매도 급락더미 집계 방식으로 개편
+    - `매수체크()` 내 실매수 계열 4곳(정상 체결 및 잔고/증거금 부족 대체)을 `reset_crash_dummy_cycle()`로 일원화
+    - `매도체크()` 내 1차 분할익절·분할 생략 2단계 승격·`sell_orders` 체결 시 활성 급락더미 1회 개별 차감 및 텔레그램 `🛡️ 급락더미 카운터` 변동 안내 추가, 하단 일괄 리셋(`partial_sell_events or normal_sell_completed`) 제거(보유 `0개` 완전 청산 정리만 유지) 및 미사용 `normal_sell_completed` 제거
+  - **수동 매수 스크립트 동기화 (`manual_buy.py`)**:
+    - `reset_crash_dummy_cycle()` 추가, `update_round_stage()`/`매수기록()`에 `crash_cycle_active=False` 반영
+    - `execute_manual_buy()`에서 수동 조건 매수 및 `--force` 강제 매수 모두 `reset_crash_dummy_cycle()` 호출(결정 A)
+  - **설계 계획서 및 README 현행화**: `.plan/2026-12-09_1204_급락더미_개별차감_및_사이클초기화_계획서.md` 작성·점검 및 `README.md` 본문 급락 더미 초기화 규칙 현행화
+- **검증 결과**:
+  - `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 정적 구문 검사 통과 (종료 코드 0)
+  - `python manual_buy.py --help` CLI 인자 파싱 통과 (종료 코드 0)
+  - 격리 임시 환경 9개 시나리오(18개 체크) 전체 통과 (`ALL 18 SCENARIO CHECKS PASSED`: 2개 중 1개 분할익절 `2→1` 및 Stage 2 최종청산 중복 차감 방지, 재급락 `2/2` 및 실매수 초기화, 이전 사이클 더미 격리, 실매수/잔고부족 더미 익절 미차감, 즉시 전량청산 차감, 보유 0개 정리, 구버전 JSON 이관·자가보정, JSON 유실 엑셀 역추적)
+  - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 파일 배포 및 원격 구문·크론 로그 점검 완료

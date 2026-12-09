@@ -363,6 +363,31 @@ def set_crash_dummy_streak(stock_code, streak, reason="") -> int:
     save_round_state(state)
     return new_val
 
+def reset_crash_dummy_cycle(stock_code, reason="") -> int:
+    """실매수 체결로 급락 사이클 종료: 카운터 0 + 모든 차수 crash_cycle_active=False (1회 저장)."""
+    state = load_round_state()
+    stock_dict = state.setdefault(stock_code, {})
+    stock_dict.setdefault("offset_pool_usdt", 0.0)
+    stock_dict.setdefault("offset_total_used_usdt", 0.0)
+    try:
+        prev_val = int(stock_dict.get("crash_dummy_streak", 0) or 0)
+    except Exception:
+        prev_val = 0
+    deactivated = 0
+    for r in (stock_dict.get("rounds", {}) or {}).values():
+        if isinstance(r, dict):
+            if r.get("crash_cycle_active"):
+                deactivated += 1
+            r["crash_cycle_active"] = False
+    stock_dict["crash_dummy_streak"] = 0
+    if prev_val != 0 or deactivated > 0:
+        stock_dict["crash_dummy_updated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+        if reason:
+            stock_dict["crash_dummy_last_note"] = str(reason)
+        print(f"[급락더미 사이클 초기화] {stock_code}: {prev_val} -> 0 (활성 해제 {deactivated}개)" + (f" ({reason})" if reason else ""))
+    save_round_state(state)
+    return 0
+
 def _sync_bot_state_to_sheet(exchange, symbol, stock_code):
     """대시보드 및 구글 시트 상태(STATE_SYNC)를 최신 보유 차수로 동기화합니다."""
     try:
@@ -449,6 +474,7 @@ def update_round_stage(
     offset_count=None,
     is_dummy=None,
     dummy_reason=None,
+    crash_cycle_active=None,
 ):
     state = load_round_state()
     stock_dict = state.setdefault(stock_code, {})
@@ -500,6 +526,8 @@ def update_round_stage(
         r_info["is_dummy"] = bool(is_dummy)
     if dummy_reason is not None:
         r_info["dummy_reason"] = _clean_dummy_reason(dummy_reason)
+    if crash_cycle_active is not None:
+        r_info["crash_cycle_active"] = bool(crash_cycle_active)
     if stage == 2 and not r_info.get("stage2_entered_at"):
         r_info["stage2_entered_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -720,6 +748,7 @@ def 매수기록(stock_code, round_number, buy_price, quantity, high_drop_condit
         offset_count=0,
         is_dummy=False,
         dummy_reason="",
+        crash_cycle_active=False,
     )
     print(f"✅ {stock_code} {round_number}차 매수 기록 및 상태(1단계) 등록 완료 (매수가: {buy_price}, 수량: {quantity})")
 
@@ -1237,8 +1266,11 @@ def execute_manual_buy(check_only: bool = False, force: bool = False):
     buy_amt = real_buy_qty
 
     # 8. 엑셀 매매기록 및 JSON 상태 동기화 저장
-    if not force and cur_crash_streak > 0:
-        set_crash_dummy_streak(stock_code, 0, reason="수동 조건 실매수 체결로 카운터 리셋")
+    # 실매수 체결 시(조건 매수 및 --force 모두) 급락더미 사이클 초기화 (결정 A)
+    reset_crash_dummy_cycle(
+        stock_code,
+        reason=("수동 강제(--force) 실매수 체결로 급락더미 사이클 초기화" if force else "수동 조건 실매수 체결로 급락더미 사이클 초기화"),
+    )
     매수기록(stock_code, next_round, real_buy_price, buy_amt, high_drop_condition)
 
     # 9. 텔레그램 및 구글 시트 알림
