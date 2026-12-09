@@ -620,3 +620,14 @@
   - `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 정적 구문 검사 통과 (종료 코드 0)
   - `python manual_buy.py --help` CLI 인자 파싱 통과 (종료 코드 0)
   - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 파일 배포 및 원격 구문·상태 점검 완료
+
+## [2026-12-09 11:53] 업데이트 이력 (Commit ID: PENDING)
+- **요청 사항**:
+  - `bitget_Ejftkdhvkf.py` 및 `manual_buy.py`의 구글 시트 체결 로깅(`sheet_logger.log_trade`) 이벤트명(`event`) 명시 반영 내역 README 업데이트, GitHub 커밋/푸시 및 EC2 실서버 배포 (`/git-commit`)
+- **수정 내용**:
+  - `bitget_Ejftkdhvkf.py`: `sheet_logger.log_trade()` 호출 6곳에 명시적 `event` 필드 추가 (`OFFSET_TRIM_PARTIAL`, `OFFSET_TRIM_FULL`, `SELL_DUMMY`/`SELL` 분할익절 및 최종청산, `BUY_DUMMY`, `BUY`)
+  - `manual_buy.py`: `execute_manual_buy()` 내 `sheet_logger.log_trade()` 호출에 `event="BUY"` 추가
+- **검증 결과**:
+  - `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 로컬 정적 구문 검사 통과 (종료 코드 0)
+  - `python manual_buy.py --help` CLI 인자 파싱 통과 (종료 코드 0)
+  - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 파일 배포 및 원격 구문·실행 로그 점검 완료

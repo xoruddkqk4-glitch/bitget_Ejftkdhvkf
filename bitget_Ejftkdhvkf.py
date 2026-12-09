@@ -2097,6 +2097,7 @@ def execute_offset_rescue(exchange, symbol, stock_code, df, current_price, curre
                 fee=fee_usdt,
                 pnl=this_pnl,
                 pnl_pct=this_pct,
+                event="OFFSET_TRIM_PARTIAL",
                 close_all=False,
                 note=f"구제 적립금 부분 상계 (보전 ${used_pool:.2f}, 잔여 {new_rem_qty}주)",
             )
@@ -2142,6 +2143,7 @@ def execute_offset_rescue(exchange, symbol, stock_code, df, current_price, curre
                 fee=fee_usdt,
                 pnl=this_pnl,
                 pnl_pct=this_pct,
+                event="OFFSET_TRIM_FULL",
                 close_all=True,
                 note=f"구제 적립금 전량 상계 완결 (보전 ${used_pool:.2f}, 합산수익률 {profit_pct:+.2f}%)",
             )
@@ -2466,6 +2468,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                             fee=0.0 if is_dummy else part1_fee,
                             pnl=0.0 if is_dummy else part1_pnl,
                             pnl_pct=part1_profit_pct,
+                            event="SELL_DUMMY" if is_dummy else "SELL",
                             is_dummy=is_dummy,
                             close_all=False,
                             note=(
@@ -2781,6 +2784,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
             fee=0.0 if is_dummy else fee_usdt,
             pnl=0.0 if is_dummy else real_pnl,
             pnl_pct=part2_pct if has_part1 else profit_pct,
+            event="SELL_DUMMY" if is_dummy else "SELL",
             is_dummy=is_dummy,
             close_all=True,
             note=sheet_note,
@@ -3210,6 +3214,7 @@ def _record_dummy_buy(
         level=f"더미 {next_round}차",
         price=dummy_price,
         amount=dummy_qty,
+        event="BUY_DUMMY",
         is_dummy=True,
         note=sheet_note,
     )
@@ -3468,6 +3473,7 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
             level=f"{next_round}차",
             price=real_buy_price,
             amount=buy_amt,
+            event="BUY",
             note=f"떨사 분할 매수 실행 ({buy_eval['reason_summary']}){crash_resume_note} (낙폭률 {drop_rate:.2f}%)"
         )
         _sync_bot_state_to_sheet(exchange, symbol, stock_code)

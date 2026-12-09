@@ -1269,6 +1269,7 @@ def execute_manual_buy(check_only: bool = False, force: bool = False):
             level=f"{next_round}차(수동)",
             price=real_buy_price,
             amount=buy_amt,
+            event="BUY",
             note=f"떨사 수동 매수 실행 ({buy_kind_desc}, 낙폭률 {high_drop_rate:.2f}%)"
         )
         _sync_bot_state_to_sheet(exchange, symbol, stock_code)
