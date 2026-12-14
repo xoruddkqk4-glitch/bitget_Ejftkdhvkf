@@ -1108,6 +1108,7 @@ CRASH_DUMMY_MAX_STREAK = 2              # 연속 급락 시 전략적 더미 최
 CRASH_OPEN_DROP_PCT = 0.060             # 급락 기준 ①: 당일 시가 대비 -6.0% 이상 하락 (0 이하 설정 시 비활성)
 CRASH_PREV_CLOSE_DROP_PCT = 0.080       # 급락 기준 ②: 전일 종가 대비 -8.0% 이상 하락 (갭하락 포착용, 0 이하 설정 시 비활성)
 CRASH_DUMMY_SKIP_ON_HIGH_DROP = False   # True 시 40일 고점대비 -40% 대폭락 구간에서는 급락 더미 생략 후 즉시 실매수
+CRASH_DUMMY_SKIP_STAGE2 = True          # True 시 급락 더미는 1차 조건 충족 시 2단계 트레일링 생략 후 즉시 100% 가상 전량 청산
 
 # 고점 계산 기간 (2026-08-06: LS떨사오팔봇과 통일, 백테스팅 최적값)
 LOOKBACK_DAYS = 40
@@ -2322,6 +2323,9 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
         r_key = str(round_number)
         r_info = rounds_dict.get(r_key, {})
         is_dummy = _to_bool_safe(row.get("더미여부", False)) or bool(r_info.get("is_dummy", False))
+        dummy_reason = _clean_dummy_reason(row.get("더미사유", "")) or _clean_dummy_reason(r_info.get("dummy_reason", ""))
+        is_crash_dummy = bool(is_dummy and _is_crash_dummy_reason(dummy_reason))
+        skip_stage2_for_crash = bool(CRASH_DUMMY_SKIP_STAGE2 and is_crash_dummy)
         current_stage = int(r_info.get("stage", 1))
         preservation_line = float(r_info.get("preservation_line", target_price))
         initial_quantity = float(r_info.get("initial_quantity", excel_quantity) or excel_quantity)
@@ -2364,10 +2368,14 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                     if deep_loss_seen:
                         rebound_price = buy_price * (1.0 + RESCUE_REBOUND_TRIGGER_PCT)
                         if current_price >= rebound_price:
-                            if is_ma5_broken:
+                            if skip_stage2_for_crash or is_ma5_broken:
                                 reason_str = (
-                                    f"구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 + "
-                                    f"{TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 하회 전량 청산(완성봉 {prev_close_4h:.2f} < {TREND_MA_PERIOD}MA {ma5_4h:.2f})"
+                                    f"급락더미 구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 (2단계 트레일링 생략 즉시 전량 청산)"
+                                    if skip_stage2_for_crash
+                                    else (
+                                        f"구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 + "
+                                        f"{TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 하회 전량 청산(완성봉 {prev_close_4h:.2f} < {TREND_MA_PERIOD}MA {ma5_4h:.2f})"
+                                    )
                                 )
                                 print(f"{stock_code} {round_number}차 {dummy_tag}{reason_str} -> 100% 반등 청산!")
                                 sell_orders.append((index, quantity, current_price * 0.98, reason_str, buy_price, buy_date, round_number, "RESCUE_REBOUND", is_dummy))
@@ -2430,14 +2438,15 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                     # [구간 1] 0 ~ 25일 정상 수익 추구 구간 (+2.5%)
                     part1_ratio, part1_pct_str, rem_pct_str, part1_pct_val = get_stage1_partial_sell_config()
 
-                    # [방식 1] 1단계 통과 시점에 이미 1h 5MA가 꺾여 있거나(is_ma5_broken == True),
+                    # [방식 1] 급락 더미 2단계 생략 설정이거나, 1단계 통과 시점에 이미 1h 5MA가 꺾여 있거나(is_ma5_broken == True),
                     # STAGE1_PARTIAL_SELL_PCT가 100%로 설정된 경우 즉시 100% 전량 익절
-                    if is_ma5_broken or part1_ratio >= 1.0:
-                        reason_str = (
-                            f"1차 목표가 도달 + {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 하회 전량 익절(완성봉 {prev_close_4h:.2f} < {TREND_MA_PERIOD}MA {ma5_4h:.2f})"
-                            if is_ma5_broken
-                            else f"1차 목표가 도달 ({part1_pct_str} 전량 익절 설정)"
-                        )
+                    if skip_stage2_for_crash or is_ma5_broken or part1_ratio >= 1.0:
+                        if skip_stage2_for_crash:
+                            reason_str = f"급락더미 1차 목표가 도달 (+{target_pct*100:.1f}%, 2단계 트레일링 생략 즉시 전량 청산)"
+                        elif is_ma5_broken:
+                            reason_str = f"1차 목표가 도달 + {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 하회 전량 익절(완성봉 {prev_close_4h:.2f} < {TREND_MA_PERIOD}MA {ma5_4h:.2f})"
+                        else:
+                            reason_str = f"1차 목표가 도달 ({part1_pct_str} 전량 익절 설정)"
                         print(f"{stock_code} {round_number}차 {dummy_tag}{reason_str} -> 100% 전량 즉시 익절!")
                         sell_orders.append((
                             index,
@@ -2609,6 +2618,13 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
 
         # 3) 2단계: 추세추종 (기존 수익 추세추종 + 구제 반등 추세추종 + 본전 래칫 상향)
         elif current_stage == 2:
+            if skip_stage2_for_crash:
+                order_tag = "RESCUE_STAGE2" if rescue_stage2 else "NORMAL"
+                reason_str = "급락더미 2단계 트레일링 생략 즉시 잔여 전량 청산"
+                print(f"{stock_code} {round_number}차 {dummy_tag}{reason_str}")
+                sell_orders.append((index, quantity, current_price * 0.98, reason_str, buy_price, buy_date, round_number, order_tag, is_dummy))
+                continue
+
             if rescue_stage2:
                 be_line = buy_price * (1.0 + STEPDOWN_BREAKEVEN_PCT)
                 if current_price >= be_line and preservation_line < be_line - 1e-6:
