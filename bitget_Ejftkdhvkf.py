@@ -68,8 +68,8 @@ from zoneinfo import ZoneInfo
 # --- 시간 기준: 한국시간(KST) 및 미국동부시간(US_EASTERN, 썸머타임 자동 반영) ---
 KST = ZoneInfo("Asia/Seoul")
 US_EASTERN = ZoneInfo("America/New_York")
-DAILY_CHECK_ET_HOUR = 15    # 미국 정규장 마감(16:00 ET) 10분 전 시각(시)
-DAILY_CHECK_ET_MINUTE = 51  # 미국 정규장 마감(16:00 ET) 10분 전 시각(분)
+DAILY_CHECK_ET_HOUR = 15    # 미국 정규장 마감(16:00 ET) 4분 전 시각(시)
+DAILY_CHECK_ET_MINUTE = 56  # 미국 정규장 마감(16:00 ET) 4분 전 시각(분)
 
 # --- 미국 정규장 마감 시각 하이브리드 판별 (pandas_market_calendars + 표준 라이브러리 폴백 + 일일 파일 캐시) ---
 US_EARLY_CLOSE_OVERRIDES = {}  # 돌발 임시 조기폐장 수동 지정 예: {"2026-12-31": (13, 0)}
@@ -154,7 +154,7 @@ def get_us_market_close_et(target_date=None):
 
 
 def get_daily_check_et_hour(now_et=None):
-    """당일 미국 정규장 마감 10분 전 기준 시각(시, 정규장 15 / 조기폐장 12) 반환. 휴장일은 None."""
+    """당일 미국 정규장 마감 4분 전 기준 시각(시, 정규장 15 / 조기폐장 12) 반환. 휴장일은 None."""
     if now_et is None:
         now_et = datetime.now(US_EASTERN)
     close_et = get_us_market_close_et(now_et.date())
@@ -3055,7 +3055,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                 pool_footer += f"\n🛡️ 급락 더미 방어 상태: {format_crash_streak(cur_crash_s, compact=False)}"
         rounds_detail_str = ("\n🎯 차수별 매도 기준가:\n" + "\n".join(rounds_detail_lines) + pool_footer) if rounds_detail_lines else pool_footer
 
-        # 1) 매일 1회 일일 매수 점검 턴 (평일 15:51 ET [썸머타임 자동 반영] 또는 force_buy):
+        # 1) 매일 1회 일일 매수 점검 턴 (평일 15:56 ET [썸머타임 자동 반영] 또는 force_buy):
         #    사용자 요청에 따라 매도 점검 결과(매도 없음)와 매수 결과를 순차적으로 항상 전송
         if is_daily_buy_turn:
             # 매수 메시지와 일관성을 위해 가능하면 LS 현재가 조회 시도, 실패 시 선물 현재가 사용
@@ -3076,7 +3076,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
             )
             telegram_alert.SendMessage(msg)
             print(f"[매도 점검] {stock_code} 매도 없음 알림 발송 (일일 매수 점검 턴 / 잔여 {remaining}개)")
-        # 2) 그 외 일반 시간대의 4시간 간격 51분 (정기 브리핑: 미국 장 마감 10분 전 기준 4시간 간격, 썸머타임 자동 반영):
+        # 2) 그 외 일반 시간대의 4시간 간격 56분 (정기 브리핑: 미국 장 마감 4분 전 기준 4시간 간격, 썸머타임 자동 반영):
         #    알림 피로도 최적화를 위해 2단계 추세추종 차수가 1개 이상 존재할 때만 발송
         elif now_et.minute == DAILY_CHECK_ET_MINUTE and (now_et.hour - DAILY_CHECK_ET_HOUR) % STAGE2_BRIEFING_INTERVAL_HOURS == 0:
             latest_state = load_round_state()
@@ -3629,9 +3629,9 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
 # ✅ 매수/매도 프로세스
 # =========================
 def 매수매도프로세스(exchange, symbol, stock_code, default_invest_money):
-    # 1. 일일 매수/매도2단계 진입 체크 시점 판별 : 미국 동부시간(ET) 평일 장 마감 10분 전 (정규장 15:51 / 조기폐장 12:51 ET, 썸머타임 자동 반영)
-    #    - 썸머타임 적용(EDT, UTC-4): 15:51 EDT = 19:51 UTC = 04:51 KST (조기폐장 12:51 EDT = 16:51 UTC = 01:51 KST)
-    #    - 썸머타임 해제(EST, UTC-5): 15:51 EST = 20:51 UTC = 05:51 KST (조기폐장 12:51 EST = 17:51 UTC = 02:51 KST)
+    # 1. 일일 매수/매도2단계 진입 체크 시점 판별 : 미국 동부시간(ET) 평일 장 마감 4분 전 (정규장 15:56 / 조기폐장 12:56 ET, 썸머타임 자동 반영)
+    #    - 썸머타임 적용(EDT, UTC-4): 15:56 EDT = 19:56 UTC = 04:56 KST (조기폐장 12:56 EDT = 16:56 UTC = 01:56 KST)
+    #    - 썸머타임 해제(EST, UTC-5): 15:56 EST = 20:56 UTC = 05:56 KST (조기폐장 12:56 EST = 17:56 UTC = 02:56 KST)
     now_utc = datetime.now(timezone.utc)
     now_et = now_utc.astimezone(US_EASTERN)
     et_tz_name = now_et.tzname() or "ET"
@@ -3672,7 +3672,7 @@ def 매수매도프로세스(exchange, symbol, stock_code, default_invest_money)
         # 매도 메시지와 매수 메시지 순차 전송 시 텔레그램 수신 순서 보장을 위해 2초 대기
         time.sleep(2)
 
-    # 4. [일일 매수 체크] : 미국 장 마감 10분 전(평일 15:51 ET) 턴에만 실행!
+    # 4. [일일 매수 체크] : 미국 장 마감 4분 전(평일 15:56 ET) 턴에만 실행!
     if is_daily_buy_turn:
         print(f"[일일 매수 실행] {schedule_desc} (현재: {now_et.strftime('%H:%M:%S')} {et_tz_name} / {now_utc.strftime('%H:%M:%S')} UTC) 매수 조건을 점검합니다.")
         매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv)
