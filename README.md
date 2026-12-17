@@ -713,7 +713,7 @@
   - `python -m py_compile bitget_Ejftkdhvkf.py` 로컬 정적 구문 검사 통과
   - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포 및 원격 구문(`py_compile`)·설정값·크론 로그(`cron.log`) 점검 완료
 
-## [2026-12-17 23:03] 업데이트 이력 (Commit ID: PENDING)
+## [2026-12-17 23:03] 업데이트 이력 (Commit ID: afb35f9)
 - **요청 사항**:
   - 2단계 `1h 5MA` 매도 시 완성봉 마감 대기 방식의 급락 지연 리스크를 보완하기 위해 대안 A(완성봉 기본 `-0.4%` + 실시간 급락 비상 탈출 `-1.8%` 2중 기준) 적용 및 `/git-commit` 배포
 - **수정 내용**:
