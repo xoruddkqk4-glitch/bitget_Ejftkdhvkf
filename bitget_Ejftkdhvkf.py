@@ -1131,7 +1131,7 @@ PRESERVATION_LINE_MULTIPLIER = 0.998  # 보존선 방어 매도 계수 (현재�
 STAGE1_PARTIAL_SELL_PCT = 50         # ★ 1차 목표가 통과 시 즉시 분할익절할 비율(%) — 여기서 자유롭게 조정하세요!
                                      #   (예: 50 → 50% 익절 후 50% 2단계, 30 → 30% 익절 후 70% 2단계, 0 → 분할 없이 100% 2단계, 100 → 100% 즉시 전량 익절)
                                      #   ※ 50(백분율) 또는 0.50(비율) 모두 자동 인식합니다.
-STAGE2_BRIEFING_INTERVAL_HOURS = 4   # 2단계 진입 차수 보유 시 정기 브리핑 발송 간격 (시간 단위)
+STAGE2_BRIEFING_INTERVAL_HOURS = 0   # 2단계 진입 차수 보유 시 정기 브리핑 발송 간격 (시간 단위, 0 이하 설정 시 비활성화 → 새벽 일일 점검 1회만 발송)
 
 def get_stage1_partial_sell_config():
     """
@@ -3019,10 +3019,16 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                             stage2_tag = "2단계 진입"
                         _bp = float(TREND_MA_BUFFER_PCT)
                         _br = (_bp / 100.0) if _bp >= 0.05 else max(0.0, _bp)
-                        _ma_disp = ma5_4h * (1.0 - _br) if ma5_4h > 0 else 0.0
-                        ma_str = f"{_ma_disp:.2f}({stage2_tag})" if _ma_disp > 0 else f"{r_pres_line:.2f}({stage2_tag})"
+                        _pres_trigger = r_pres_line * PRESERVATION_LINE_MULTIPLIER
+                        _ma_trigger = ma5_4h * (1.0 - _br) if ma5_4h > 0 else 0.0
+                        if _ma_trigger > 0 and _ma_trigger >= _pres_trigger:
+                            active_sell_price = _ma_trigger
+                            cond_label = f"조건2: {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA"
+                        else:
+                            active_sell_price = _pres_trigger
+                            cond_label = "조건1: 최저보전가"
                         rounds_detail_lines.append(
-                            f"  • {r_label}: {ma_str} (매수가 {b_price:.2f}, 보존선 {r_pres_line:.2f}{force_sell_str})"
+                            f"  • {r_label}: {active_sell_price:.2f}({stage2_tag} · {cond_label}) (매수가 {b_price:.2f}{force_sell_str})"
                         )
                     else:
                         if (r_is_rescue_phase or r_rescue_mode) and not ENABLE_HARD_TIMECUT:
@@ -3076,9 +3082,8 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
             )
             telegram_alert.SendMessage(msg)
             print(f"[매도 점검] {stock_code} 매도 없음 알림 발송 (일일 매수 점검 턴 / 잔여 {remaining}개)")
-        # 2) 그 외 일반 시간대의 4시간 간격 56분 (정기 브리핑: 미국 장 마감 4분 전 기준 4시간 간격, 썸머타임 자동 반영):
-        #    알림 피로도 최적화를 위해 2단계 추세추종 차수가 1개 이상 존재할 때만 발송
-        elif now_et.minute == DAILY_CHECK_ET_MINUTE and (now_et.hour - DAILY_CHECK_ET_HOUR) % STAGE2_BRIEFING_INTERVAL_HOURS == 0:
+        # 2) 그 외 일반 시간대의 정기 브리핑 (STAGE2_BRIEFING_INTERVAL_HOURS > 0일 때만, 2단계 추세추종 차수 1개 이상 보유 시 발송):
+        elif STAGE2_BRIEFING_INTERVAL_HOURS > 0 and now_et.minute == DAILY_CHECK_ET_MINUTE and (now_et.hour - DAILY_CHECK_ET_HOUR) % STAGE2_BRIEFING_INTERVAL_HOURS == 0:
             latest_state = load_round_state()
             latest_rounds = latest_state.get(stock_code, {}).get("rounds", {})
             stage2_cnt = sum(1 for r in latest_rounds.values() if r.get("stage") == 2)

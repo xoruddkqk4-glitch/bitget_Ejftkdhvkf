@@ -38,7 +38,7 @@
 | `TREND_MA_BUFFER_PCT` | `0.004` | 낮 시간대·주말장 횡보 노이즈 방지용 이평선 하단 버퍼 (`0.004` = `-0.4%`) |
 | `PRESERVATION_LINE_MULTIPLIER` | `0.998` | 보존선 방어 매도 계수 (`현재가 ≤ 보존선 × 0.998` 시 방어 매도) |
 | `STAGE1_PARTIAL_SELL_PCT` | `50` | 1단계 목표가 통과 시 즉시 분할익절할 비율(%) (`50` 또는 `0.50` 모두 인식) |
-| `STAGE2_BRIEFING_INTERVAL_HOURS` | `4` | 2단계 진입 차수 보유 시 정기 브리핑 발송 간격 (시간 단위) |
+| `STAGE2_BRIEFING_INTERVAL_HOURS` | `0` | 2단계 진입 차수 보유 시 정기 브리핑 발송 간격 (시간 단위, `0` 이하 비활성화 → 새벽 일일 점검 1회만 발송) |
 | `ENABLE_HARD_TIMECUT` | `False` | `False` 시 기계적 강제 손절 폐지 및 41일차부터 구제 모드 전환 |
 | `STEPDOWN_BREAKEVEN_START_DAYS` | `26` | 본전 탈출 구간 시작 경과일 (`26~40일` 구간, `0~25일`은 `+2.5%`) |
 | `STEPDOWN_BREAKEVEN_PCT` | `0.002` | `26~40일` 본전 탈출 목표(`+0.2%`) 및 구제 2단계 본전 래칫 잠금선 |
@@ -697,3 +697,17 @@
 - **검증 결과**:
   - `python -m py_compile bitget_Ejftkdhvkf.py` 로컬 정적 구문 검사 통과
   - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포 및 원격 구문(`py_compile`)·설정값(`DAILY_CHECK_ET_MINUTE = 56`)·크론탭(`1-59/5`)·크론 로그(`cron.log`) 점검 완료
+
+## [2026-12-17 15:24] 업데이트 이력 (Commit ID: PENDING)
+- **요청 사항**:
+  - 2단계 추세추종 차수 보유 중에도 4시간 간격 정기 브리핑을 발송하지 않고 새벽 일일 점검 1회만 수신하도록 변경 요청
+  - 텔레그램 메시지(`🎯 차수별 매도 기준가`)에서 2단계 차수에 대해 매도 조건 1(최저보전가)과 매도 조건 2(1h 5MA 버퍼) 중 실제 우선 적용되는 조건 1개를 표시하고 라벨로 조건 1/2 여부를 명시하도록 개선 요청
+- **수정 내용**:
+  - `bitget_Ejftkdhvkf.py`:
+    - `STAGE2_BRIEFING_INTERVAL_HOURS = 4` → `0` 변경 (`L1134`: 0 이하 비활성화 → 2단계 보유 중에도 새벽 일일 점검 1회만 발송, 상시 매도 감시 및 실제 매도 알림은 유지)
+    - 정기 브리핑 분기 조건에 `STAGE2_BRIEFING_INTERVAL_HOURS > 0` 가드 추가 (`L3079-L3080`: `ZeroDivisionError` 방지)
+    - 2단계 차수 텔레그램 브리핑 포맷 개선 (`L3020-L3032`): `조건1: 최저보전가`(`보존선 × 0.998`)와 `조건2: 1h 5MA`(`1h 5MA × 0.996`) 중 더 높은 가격(우선 적용 조건)을 표시하고 `(2단계 잔여50% · 조건2: 1h 5MA)` / `(2단계 잔여50% · 조건1: 최저보전가)` 라벨 명시 (MA 미조회 시 조건 1 폴백)
+  - `README.md`: 본문 설정 표(`STAGE2_BRIEFING_INTERVAL_HOURS = 0`) 현행화 및 하단 변경 이력 누적
+- **검증 결과**:
+  - `python -m py_compile bitget_Ejftkdhvkf.py` 로컬 정적 구문 검사 통과
+  - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포 및 원격 구문(`py_compile`)·설정값·크론 로그(`cron.log`) 점검 완료
