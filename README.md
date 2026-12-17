@@ -751,7 +751,7 @@
   - AST 기반 단위 검증 5개 경계 시나리오 통과 (`cut=38.7988`: 일반 흔들기 `-1.39%` 홀딩, 비상 급락 `-1.82%` 즉시 매도, `0` 비활성, `%` 정규화 `1.8 -> 0.018`, `MA=0` 방어)
   - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포 및 원격 구문(`py_compile`)·설정값·크론 로그(`cron.log`) 점검 완료
 
-## [2026-12-18 08:55] 업데이트 이력 (Commit ID: PENDING)
+## [2026-12-18 08:55] 업데이트 이력 (Commit ID: e6b55d6)
 - **요청 사항**:
   - 기존 떨사오팔(Long) 전략에 V3 기반 조건부 **오사떨팔(Short)** 양방향 전략을 확장하고, 숏 수익을 41일+ 고가 구제 롱 소각에 연동하는 설계·시뮬레이션 검증 및 구현 (`/ask` → `/apply` → `/git-commit`)
   - 숏 스위치 가동 범위를 `7~13차`(`SHORT_SWITCH_MAX_LONG_ROUNDS = 13`)로 제한해 극단 바닥 V자 반등 및 롱 매수 재원을 보호하고, 적극적 구제 부스터형(`ENABLE_SHORT_SURGE_DUMMY = False`), 급등 더미 최대 `4회` 상한 제외, 차수 유지력 3대 자금 해법(`ADJ_DIVISOR = 20.0`, `SHORT_INVEST_RATIO = 0.5`, `SHORT_RESERVE_LONG_UNITS = 2.0`) 반영
