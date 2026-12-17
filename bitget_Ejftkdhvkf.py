@@ -463,6 +463,35 @@ def get_trend_ma_status(exchange, symbol):
     except Exception as e:
         print(f"[{TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 조회 에러] {e}")
         return False, 0.0, 0.0
+
+
+def _norm_emergency_buffer_ratio(val) -> float:
+    """실시간 급락 비상 탈출 버퍼를 0.0~1.0 비율로 정규화 (0 이하 비활성, 0.5 이상은 %로 간주)."""
+    try:
+        v = float(val or 0.0)
+    except Exception:
+        return 0.0
+    if v <= 0.0:
+        return 0.0
+    return (v / 100.0) if v >= 0.5 else v
+
+
+def evaluate_intrabar_ma_emergency(current_price, ma_val):
+    """
+    1h 완성봉 마감 전 실시간 현재가가 TREND_MA_PERIOD MA 대비
+    실시간 급락 비상 버퍼(TREND_MA_INTRABAR_EMERGENCY_PCT) 아래로 이탈했는지 판정.
+    반환: (is_emergency, emergency_cut_price, emergency_ratio)
+    """
+    ratio = _norm_emergency_buffer_ratio(TREND_MA_INTRABAR_EMERGENCY_PCT)
+    try:
+        curr_f = float(current_price or 0.0)
+        ma_f = float(ma_val or 0.0)
+    except Exception:
+        return False, 0.0, ratio
+    if ratio <= 0.0 or ma_f <= 0.0 or curr_f <= 0.0:
+        return False, 0.0, ratio
+    cut_price = ma_f * (1.0 - ratio)
+    return (curr_f < cut_price), cut_price, ratio
 # ===== Bitget 인프라 끝 =====
 
 from openpyxl import load_workbook
@@ -1126,7 +1155,8 @@ SELL_FEE_RATE = 0.0006  # 0.06%
 TREND_TIMEFRAME = "1h"               # 추세 판정 캔들 시간프레임 (SOXL 변동성 대응: "4h" → "1h" 적용)
 TREND_MA_PERIOD = 5                  # 이동평균선 기간 (예: 5 → 5MA, 10 → 10MA)
 TREND_OHLCV_LIMIT = 10               # 추세 판정용 OHLCV 조회 캔들 수
-TREND_MA_BUFFER_PCT = 0.004          # ★ 낮 시간대(장외 횡보) 1h 5MA 노이즈 방지용 버퍼 (0.004 = 0.4%: 완성봉 종가 < 5MA × 0.996 일 때 이탈 판정)
+TREND_MA_BUFFER_PCT = 0.004          # ★ 낮 시간대(장외 횡보) 1h 5MA 노이즈 방지용 버퍼 (0.004 = 0.4%: 직전 완성봉 종가 < 5MA × 0.996 일 때 이탈 판정)
+TREND_MA_INTRABAR_EMERGENCY_PCT = 0.018  # ★ 1h 완성봉 마감 전 실시간 급락 비상 탈출 버퍼 (0.018 = 1.8%: 현재가 < 5MA × 0.982 시 즉시 매도, 0 이하 비활성)
 PRESERVATION_LINE_MULTIPLIER = 0.998  # 보존선 방어 매도 계수 (현재가 ≤ 보존선 × 이 값이면 매도)
 STAGE1_PARTIAL_SELL_PCT = 50         # ★ 1차 목표가 통과 시 즉시 분할익절할 비율(%) — 여기서 자유롭게 조정하세요!
                                      #   (예: 50 → 50% 익절 후 50% 2단계, 30 → 30% 익절 후 70% 2단계, 0 → 분할 없이 100% 2단계, 100 → 100% 즉시 전량 익절)
@@ -2263,6 +2293,13 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
     # 대시보드 STATE_SYNC 및 2단계(추세추종) 판정을 위해 1h 5MA 지표 조회 (보유 0개여도 조회)
     rounds_dict = state.get(stock_code, {}).get("rounds", {})
     is_ma5_broken, prev_close_4h, ma5_4h = get_trend_ma_status(exchange, symbol)
+    is_ma5_emergency, ma5_emergency_cut, ma5_emergency_ratio = evaluate_intrabar_ma_emergency(current_price, ma5_4h)
+    if is_ma5_emergency:
+        print(
+            f"[{TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 실시간 비상탈출 감지] "
+            f"현재가={current_price:.4f} < 비상기준선(-{ma5_emergency_ratio*100:.2f}%)={ma5_emergency_cut:.4f} "
+            f"(원본 {TREND_MA_PERIOD}MA={ma5_4h:.4f})"
+        )
 
     # 0) 미매도 차수별 deep_loss_seen / rescue_mode 선행 동기화
     for _, pre_row in stock_data.iterrows():
@@ -2368,15 +2405,19 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                     if deep_loss_seen:
                         rebound_price = buy_price * (1.0 + RESCUE_REBOUND_TRIGGER_PCT)
                         if current_price >= rebound_price:
-                            if skip_stage2_for_crash or is_ma5_broken:
-                                reason_str = (
-                                    f"급락더미 구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 (2단계 트레일링 생략 즉시 전량 청산)"
-                                    if skip_stage2_for_crash
-                                    else (
+                            if skip_stage2_for_crash or is_ma5_broken or is_ma5_emergency:
+                                if skip_stage2_for_crash:
+                                    reason_str = f"급락더미 구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 (2단계 트레일링 생략 즉시 전량 청산)"
+                                elif is_ma5_broken:
+                                    reason_str = (
                                         f"구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 + "
                                         f"{TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 하회 전량 청산(완성봉 {prev_close_4h:.2f} < {TREND_MA_PERIOD}MA {ma5_4h:.2f})"
                                     )
-                                )
+                                else:
+                                    reason_str = (
+                                        f"구제 반등선({RESCUE_REBOUND_TRIGGER_PCT*100:+.1f}%) 도달 + "
+                                        f"{TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 실시간 비상선(-{ma5_emergency_ratio*100:.2f}%) 하회 전량 청산(현재가 {current_price:.2f} < 비상선 {ma5_emergency_cut:.2f})"
+                                    )
                                 print(f"{stock_code} {round_number}차 {dummy_tag}{reason_str} -> 100% 반등 청산!")
                                 sell_orders.append((index, quantity, current_price * 0.98, reason_str, buy_price, buy_date, round_number, "RESCUE_REBOUND", is_dummy))
                             else:
@@ -2438,13 +2479,15 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                     # [구간 1] 0 ~ 25일 정상 수익 추구 구간 (+2.5%)
                     part1_ratio, part1_pct_str, rem_pct_str, part1_pct_val = get_stage1_partial_sell_config()
 
-                    # [방식 1] 급락 더미 2단계 생략 설정이거나, 1단계 통과 시점에 이미 1h 5MA가 꺾여 있거나(is_ma5_broken == True),
+                    # [방식 1] 급락 더미 2단계 생략 설정이거나, 1단계 통과 시점에 이미 1h 5MA가 꺾여 있거나(is_ma5_broken/is_ma5_emergency),
                     # STAGE1_PARTIAL_SELL_PCT가 100%로 설정된 경우 즉시 100% 전량 익절
-                    if skip_stage2_for_crash or is_ma5_broken or part1_ratio >= 1.0:
+                    if skip_stage2_for_crash or is_ma5_broken or is_ma5_emergency or part1_ratio >= 1.0:
                         if skip_stage2_for_crash:
                             reason_str = f"급락더미 1차 목표가 도달 (+{target_pct*100:.1f}%, 2단계 트레일링 생략 즉시 전량 청산)"
                         elif is_ma5_broken:
                             reason_str = f"1차 목표가 도달 + {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 하회 전량 익절(완성봉 {prev_close_4h:.2f} < {TREND_MA_PERIOD}MA {ma5_4h:.2f})"
+                        elif is_ma5_emergency:
+                            reason_str = f"1차 목표가 도달 + {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 실시간 비상선(-{ma5_emergency_ratio*100:.2f}%) 하회 전량 익절(현재가 {current_price:.2f} < 비상선 {ma5_emergency_cut:.2f})"
                         else:
                             reason_str = f"1차 목표가 도달 ({part1_pct_str} 전량 익절 설정)"
                         print(f"{stock_code} {round_number}차 {dummy_tag}{reason_str} -> 100% 전량 즉시 익절!")
@@ -2550,7 +2593,9 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                             f"📉 매수가: {buy_price:.2f} | 📈 1차 목표가: {target_price:.2f} (+{SELL_PROFIT_PCT*100:.1f}%)\n"
                             f"💲 현재가: {current_price:.2f} | 📊 {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA: {ma5_4h:.2f}\n"
                             f"🛡️ 잔여 {rem_pct_str} 최저보존선: {target_price:.2f} (1차 목표 매도가)\n"
-                            f"💡 잔여 {rem_pct_str}는 {TREND_TIMEFRAME}봉 {TREND_MA_PERIOD}MA 꺾임 시 초과 익절 또는 보존선 하향 터치({PRESERVATION_LINE_MULTIPLIER}) 시 즉시 방어 매도합니다."
+                            f"💡 잔여 {rem_pct_str}는 {TREND_TIMEFRAME}봉 {TREND_MA_PERIOD}MA 꺾임"
+                            + (f"(완성봉 이탈 / 실시간 비상 -{ma5_emergency_ratio*100:.1f}%)" if ma5_emergency_ratio > 0 else "")
+                            + f" 시 초과 익절 또는 보존선 하향 터치({PRESERVATION_LINE_MULTIPLIER}) 시 즉시 방어 매도합니다."
                             f"{part1_pool_note}"
                         )
                         telegram_alert.SendMessage(msg)
@@ -2607,7 +2652,9 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                             f"📈 1차 목표가: {target_price:.2f} (수익률 +{SELL_PROFIT_PCT*100:.1f}%)\n"
                             f"💲 현재가: {current_price:.2f}\n"
                             f"🛡️ 최소 이익 보존선: {target_price:.2f}\n"
-                            f"💡 {TREND_TIMEFRAME}봉 {TREND_MA_PERIOD}MA 꺾임 시 초과 익절 또는 보존선 하향 터치({PRESERVATION_LINE_MULTIPLIER}) 시 즉시 방어 매도합니다."
+                            f"💡 {TREND_TIMEFRAME}봉 {TREND_MA_PERIOD}MA 꺾임"
+                            + (f"(완성봉 이탈 / 실시간 비상 -{ma5_emergency_ratio*100:.1f}%)" if ma5_emergency_ratio > 0 else "")
+                            + f" 시 초과 익절 또는 보존선 하향 터치({PRESERVATION_LINE_MULTIPLIER}) 시 즉시 방어 매도합니다."
                             f"{crash_cnt_note}"
                         )
                         telegram_alert.SendMessage(msg)
@@ -2678,8 +2725,27 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                     order_tag,
                     is_dummy,
                 ))
+            # 시나리오 ①-비상: 1h 완성봉 마감 전 실시간 급락 비상 탈출
+            elif is_ma5_emergency:
+                emerg_label = "구제 실시간 급락 비상청산" if rescue_stage2 else "실시간 급락 비상익절"
+                print(
+                    f"{stock_code} {round_number}차 {dummy_tag}{emerg_label} 조건 충족: "
+                    f"현재가 {current_price:.2f} < {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 비상기준(-{ma5_emergency_ratio*100:.2f}%) {ma5_emergency_cut:.2f} (원본MA {ma5_4h:.2f})"
+                )
+                sell_orders.append((
+                    index,
+                    quantity,
+                    current_price * 0.98,
+                    f"{emerg_label}(현재가 {current_price:.2f} < {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 비상기준 {ma5_emergency_cut:.2f}, -{ma5_emergency_ratio*100:.2f}%)",
+                    buy_price,
+                    buy_date,
+                    round_number,
+                    order_tag,
+                    is_dummy,
+                ))
             else:
-                print(f"{stock_code} {round_number}차 {dummy_tag}2단계 홀딩 중 (잔여 {quantity}주 | 현재가 {current_price:.2f} > 보존선 {preservation_line:.2f}, {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 상승 추세 유지)")
+                emerg_info = f", 비상선 {ma5_emergency_cut:.2f}" if ma5_emergency_cut > 0 else ""
+                print(f"{stock_code} {round_number}차 {dummy_tag}2단계 홀딩 중 (잔여 {quantity}주 | 현재가 {current_price:.2f} > 보존선 {preservation_line:.2f}{emerg_info}, {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 상승 추세 유지)")
 
     closed_round_nums = {r_n for (_, _, _, _, _, _, r_n, _, _) in sell_orders}
     has_other_rescue_waiting = _has_rescue_waiting(rounds_dict, exclude_rounds=closed_round_nums)
@@ -3023,7 +3089,11 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                         _ma_trigger = ma5_4h * (1.0 - _br) if ma5_4h > 0 else 0.0
                         if _ma_trigger > 0 and _ma_trigger >= _pres_trigger:
                             active_sell_price = _ma_trigger
-                            cond_label = f"조건2: {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA"
+                            cond_label = (
+                                f"조건2: {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA완성봉 / 비상 {ma5_emergency_cut:.2f}"
+                                if ma5_emergency_cut > 0
+                                else f"조건2: {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA"
+                            )
                         else:
                             active_sell_price = _pres_trigger
                             cond_label = "조건1: 최저보전가"
@@ -3152,6 +3222,7 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
                 "timeframe": TREND_TIMEFRAME,
                 "ma_period": TREND_MA_PERIOD,
                 "ma_buffer_pct": TREND_MA_BUFFER_PCT,
+                "ma_intrabar_emergency_pct": TREND_MA_INTRABAR_EMERGENCY_PCT,
                 "stage1_partial_sell_pct": STAGE1_PARTIAL_SELL_PCT,
             },
             "rounds": latest_rounds,

@@ -109,6 +109,7 @@ TREND_TIMEFRAME = "1h"
 TREND_MA_PERIOD = 5
 TREND_OHLCV_LIMIT = 10
 TREND_MA_BUFFER_PCT = 0.004
+TREND_MA_INTRABAR_EMERGENCY_PCT = 0.018
 STAGE1_PARTIAL_SELL_PCT = 50
 DATA_RETRY_COUNT = 5
 DATA_RETRY_SLEEP_SEC = 4
@@ -433,6 +434,7 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code):
                 "timeframe": TREND_TIMEFRAME,
                 "ma_period": TREND_MA_PERIOD,
                 "ma_buffer_pct": TREND_MA_BUFFER_PCT,
+                "ma_intrabar_emergency_pct": TREND_MA_INTRABAR_EMERGENCY_PCT,
                 "stage1_partial_sell_pct": STAGE1_PARTIAL_SELL_PCT,
             },
             "rounds": latest_rounds,
