@@ -389,6 +389,24 @@ def place_close_long(exchange, symbol, amount):
     order = exchange.create_market_sell_order(symbol, amount, params=params)
     return order, None
 
+def place_open_short(exchange, symbol, amount):
+    params = {"reduceOnly": False, "marginMode": MARGIN_MODE, "posSide": SHORT_POSITION_SIDE}
+    if USE_LIMIT_ORDER:
+        price = get_limit_sell_price(exchange, symbol)
+        order = exchange.create_limit_sell_order(symbol, amount, price, params=params)
+        return order, price
+    order = exchange.create_market_sell_order(symbol, amount, params=params)
+    return order, None
+
+def place_close_short(exchange, symbol, amount):
+    params = {"reduceOnly": True, "marginMode": MARGIN_MODE, "posSide": SHORT_POSITION_SIDE}
+    if USE_LIMIT_ORDER:
+        price = get_limit_buy_price(exchange, symbol)
+        order = exchange.create_limit_buy_order(symbol, amount, price, params=params)
+        return order, price
+    order = exchange.create_market_buy_order(symbol, amount, params=params)
+    return order, None
+
 def 체결가_조회(exchange, symbol, order_result, fallback_price, fallback_qty):
     """비트겟 주문의 실제 평균체결가/체결수량/체결금액 회수 (없으면 fetch_order 재시도 → fallback)."""
     if order_result:
@@ -492,6 +510,70 @@ def evaluate_intrabar_ma_emergency(current_price, ma_val):
         return False, 0.0, ratio
     cut_price = ma_f * (1.0 - ratio)
     return (curr_f < cut_price), cut_price, ratio
+
+
+def evaluate_short_ma_break(current_price, prev_1h_close, ma_val):
+    """
+    숏(오사떨팔) 2단계 하락 추세추종에서 1h 5MA 상향 돌파(하락 추세 꺾임) 및 실시간 급등 비상을 판정.
+    반환: (is_broken_up, is_emergency_up, ma_up_cut, emergency_up_cut, emergency_ratio)
+    """
+    try:
+        buf_pct = float(TREND_MA_BUFFER_PCT)
+        buf_ratio = (buf_pct / 100.0) if buf_pct >= 0.05 else max(0.0, buf_pct)
+    except Exception:
+        buf_ratio = 0.004
+    emergency_ratio = _norm_emergency_buffer_ratio(TREND_MA_INTRABAR_EMERGENCY_PCT)
+    try:
+        curr_f = float(current_price or 0.0)
+        prev_f = float(prev_1h_close or 0.0)
+        ma_f = float(ma_val or 0.0)
+    except Exception:
+        return False, False, 0.0, 0.0, emergency_ratio
+    if ma_f <= 0.0:
+        return False, False, 0.0, 0.0, emergency_ratio
+    ma_up_cut = ma_f * (1.0 + buf_ratio)
+    is_broken_up = bool(prev_f > 0.0 and prev_f > ma_up_cut)
+    emergency_up_cut = (ma_f * (1.0 + emergency_ratio)) if emergency_ratio > 0.0 else 0.0
+    is_emergency_up = bool(emergency_up_cut > 0.0 and curr_f > 0.0 and curr_f > emergency_up_cut)
+    return is_broken_up, is_emergency_up, ma_up_cut, emergency_up_cut, emergency_ratio
+
+
+def extract_daily_ma_alignment(ohlcv, current_price=None, fast_period=None, slow_period=None) -> dict:
+    """
+    일봉 OHLCV 기준 단기/중기 이동평균선(기본 20MA / 50MA) 및 완전 역배열(현재가 < 20MA < 50MA) 판정.
+    """
+    f_p = int(fast_period if fast_period is not None else SHORT_BEAR_FAST_MA)
+    s_p = int(slow_period if slow_period is not None else SHORT_BEAR_SLOW_MA)
+    ma_fast = 0.0
+    ma_slow = 0.0
+    ref_price = 0.0
+    try:
+        if current_price is not None and float(current_price) > 0:
+            ref_price = float(current_price)
+    except Exception:
+        ref_price = 0.0
+
+    try:
+        if ohlcv is not None and isinstance(ohlcv, pd.DataFrame) and len(ohlcv) > 0 and "close" in ohlcv.columns:
+            closes = pd.to_numeric(ohlcv["close"], errors="coerce").dropna()
+            closes = closes[closes > 0]
+            if len(closes) > 0:
+                if ref_price <= 0.0:
+                    ref_price = float(closes.iloc[-1])
+                if len(closes) >= f_p:
+                    ma_fast = float(closes.tail(f_p).mean())
+                if len(closes) >= s_p:
+                    ma_slow = float(closes.tail(s_p).mean())
+    except Exception as e:
+        print(f"[일봉 MA 역배열 조회 경고] {e}")
+
+    is_bear_aligned = bool(ma_fast > 0.0 and ma_slow > 0.0 and ref_price > 0.0 and (ref_price < ma_fast < ma_slow))
+    return {
+        "ma_fast": ma_fast,
+        "ma_slow": ma_slow,
+        "ref_price": ref_price,
+        "is_bear_aligned": is_bear_aligned,
+    }
 # ===== Bitget 인프라 끝 =====
 
 from openpyxl import load_workbook
@@ -611,6 +693,132 @@ def _clean_dummy_reason(val) -> str:
     if s.lower() in ("", "nan", "none", "nat"):
         return ""
     return s
+
+def _norm_position_side(val) -> str:
+    """엑셀 '포지션' 컬럼 값을 'LONG' 또는 'SHORT'로 정규화합니다. (누락/빈값/기타 -> 'LONG')"""
+    if val is None:
+        return "LONG"
+    try:
+        if pd.isna(val):
+            return "LONG"
+    except Exception:
+        pass
+    s = str(val).strip().upper()
+    if s == "SHORT":
+        return "SHORT"
+    return "LONG"
+
+def add_short_contributed_pool(stock_code, amount_usdt) -> float:
+    add_val = max(0.0, float(amount_usdt or 0.0))
+    state = load_round_state()
+    stock_dict = state.setdefault(stock_code, {})
+    cur_val = _safe_nonneg_float(stock_dict.get("short_contributed_pool_usdt", 0.0), 0.0)
+    new_val = round(cur_val + add_val, 6)
+    stock_dict["short_contributed_pool_usdt"] = new_val
+    save_round_state(state)
+    return new_val
+
+def get_short_surge_dummy_max_streak() -> int:
+    """연속 급등 더미 숏 최대 횟수를 반환합니다. (0 이하 설정 시 0 = 무제한 모드)"""
+    try:
+        val = int(SHORT_SURGE_MAX_STREAK or 0)
+    except Exception:
+        val = 0
+    return val if val > 0 else 0
+
+def format_short_surge_streak(streak, max_streak=None, compact=True) -> str:
+    s = max(0, int(streak or 0))
+    m = get_short_surge_dummy_max_streak() if max_streak is None else (int(max_streak) if int(max_streak or 0) > 0 else 0)
+    if m <= 0:
+        return f"{s}/∞" if compact else f"{s}회 진행 중 (무제한 모드)"
+    return f"{s}/{m}" if compact else f"{s}/{m} 진행 중"
+
+def _is_short_surge_dummy_reason(reason) -> bool:
+    """더미사유가 전략적 급등 더미('급등더미...')인지 판정합니다."""
+    return _clean_dummy_reason(reason).startswith("급등더미")
+
+def _is_active_short_surge_dummy_round(r_info) -> bool:
+    if not isinstance(r_info, dict):
+        return False
+    return (
+        bool(r_info.get("is_dummy", False))
+        and _is_short_surge_dummy_reason(r_info.get("dummy_reason", ""))
+        and bool(r_info.get("surge_cycle_active", False))
+    )
+
+def count_active_short_surge_cycle_rounds(short_rounds_dict) -> int:
+    if not isinstance(short_rounds_dict, dict):
+        return 0
+    return sum(1 for r in short_rounds_dict.values() if _is_active_short_surge_dummy_round(r))
+
+def _infer_short_surge_dummy_streak_from_df(short_data) -> int:
+    if short_data is None or short_data.empty or "더미사유" not in short_data.columns:
+        return 0
+    streak = 0
+    max_s = get_short_surge_dummy_max_streak()
+    for _, row in short_data.iloc[::-1].iterrows():
+        is_dum = _to_bool_safe(row.get("더미여부", False))
+        d_reason = _clean_dummy_reason(row.get("더미사유", ""))
+        if not (is_dum and d_reason.startswith("급등더미")):
+            break
+        if pd.notna(row.get("매도가", None)):
+            continue
+        streak += 1
+        if max_s > 0 and streak >= max_s:
+            break
+    return min(max_s, streak) if max_s > 0 else max(0, streak)
+
+def get_short_surge_dummy_streak(stock_code) -> int:
+    state = load_round_state()
+    raw = state.get(stock_code, {}).get("short_surge_dummy_streak", 0)
+    try:
+        val = int(raw or 0)
+    except Exception:
+        val = 0
+    max_s = get_short_surge_dummy_max_streak()
+    if max_s > 0:
+        return max(0, min(max_s, val))
+    return max(0, val)
+
+def set_short_surge_dummy_streak(stock_code, streak, reason="") -> int:
+    max_s = get_short_surge_dummy_max_streak()
+    raw_val = max(0, int(streak or 0))
+    new_val = min(max_s, raw_val) if max_s > 0 else raw_val
+    state = load_round_state()
+    stock_dict = state.setdefault(stock_code, {})
+    stock_dict["short_surge_dummy_streak"] = new_val
+    stock_dict["short_surge_dummy_updated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+    if reason:
+        stock_dict["short_surge_dummy_last_note"] = str(reason)
+    save_round_state(state)
+    return new_val
+
+def decrement_short_surge_dummy_streak(stock_code, count=1, reason="") -> int:
+    cur = get_short_surge_dummy_streak(stock_code)
+    new_val = max(0, cur - max(1, int(count or 1)))
+    return set_short_surge_dummy_streak(stock_code, new_val, reason=reason)
+
+def reset_short_surge_dummy_cycle(stock_code, reason="") -> int:
+    state = load_round_state()
+    stock_dict = state.setdefault(stock_code, {})
+    try:
+        prev_val = int(stock_dict.get("short_surge_dummy_streak", 0) or 0)
+    except Exception:
+        prev_val = 0
+    deactivated = 0
+    for r in (stock_dict.get("short_rounds", {}) or {}).values():
+        if isinstance(r, dict):
+            if r.get("surge_cycle_active"):
+                deactivated += 1
+            r["surge_cycle_active"] = False
+    stock_dict["short_surge_dummy_streak"] = 0
+    if prev_val != 0 or deactivated > 0:
+        stock_dict["short_surge_dummy_updated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+        if reason:
+            stock_dict["short_surge_dummy_last_note"] = str(reason)
+        print(f"[급등더미 사이클 초기화] {stock_code}: {prev_val} -> 0 (활성 해제 {deactivated}개)" + (f" ({reason})" if reason else ""))
+    save_round_state(state)
+    return 0
 
 def get_crash_dummy_max_streak() -> int:
     """연속 급락 더미 최대 횟수를 반환합니다. (0 이하 설정 시 0 = 무제한 모드)"""
@@ -758,11 +966,23 @@ def sync_round_state_from_excel(df, stock_code):
     stock_dict = state.setdefault(stock_code, {})
     stock_dict["offset_pool_usdt"] = _safe_nonneg_float(stock_dict.get("offset_pool_usdt", 0.0), 0.0)
     stock_dict["offset_total_used_usdt"] = _safe_nonneg_float(stock_dict.get("offset_total_used_usdt", 0.0), 0.0)
+    stock_dict.setdefault("short_switch_active", False)
+    stock_dict["short_contributed_pool_usdt"] = _safe_nonneg_float(stock_dict.get("short_contributed_pool_usdt", 0.0), 0.0)
     has_saved_streak = ("crash_dummy_streak" in stock_dict and stock_dict.get("crash_dummy_streak") is not None)
+    has_saved_short_streak = ("short_surge_dummy_streak" in stock_dict and stock_dict.get("short_surge_dummy_streak") is not None)
     rounds = stock_dict.setdefault("rounds", {})
+    short_rounds = stock_dict.setdefault("short_rounds", {})
 
     if df is not None and not df.empty and "종목" in df.columns:
-        stock_data = df[df["종목"] == stock_code]
+        if "포지션" not in df.columns:
+            df["포지션"] = "LONG"
+        else:
+            df["포지션"] = df["포지션"].apply(_norm_position_side)
+
+        stock_all = df[df["종목"] == stock_code]
+        stock_data = stock_all[stock_all["포지션"] == "LONG"]
+        short_data = stock_all[stock_all["포지션"] == "SHORT"]
+
         max_s = get_crash_dummy_max_streak()
         if has_saved_streak:
             try:
@@ -773,7 +993,7 @@ def sync_round_state_from_excel(df, stock_code):
         else:
             stock_dict["crash_dummy_streak"] = _infer_crash_dummy_streak_from_df(stock_data)
 
-        # 1. 미매도 상태인 행(매도가가 없는 행)만 추출하여 매수가 기준 내림차순 정렬 및 1~N차 빈칸 없이 앞당김 정렬
+        # 1. 미매도 LONG 행(매도가가 없는 행)만 추출하여 매수가 기준 내림차순 정렬 및 1~N차 빈칸 없이 앞당김 정렬
         active_rows = stock_data[stock_data["매도가"].isna()].copy()
         excel_updated = False
         prev_rounds = dict(rounds)
@@ -970,6 +1190,142 @@ def sync_round_state_from_excel(df, stock_code):
 
         stock_dict["rounds"] = new_rounds
 
+        # 2. 미청산 SHORT 행만 독립 추출하여 진입가(매수가) 기준 오름차순 정렬 및 1~M차 앞당김 동기화
+        max_short_s = get_short_surge_dummy_max_streak()
+        if has_saved_short_streak:
+            try:
+                cur_sv = max(0, int(stock_dict.get("short_surge_dummy_streak", 0) or 0))
+                stock_dict["short_surge_dummy_streak"] = min(max_short_s, cur_sv) if max_short_s > 0 else cur_sv
+            except Exception:
+                stock_dict["short_surge_dummy_streak"] = 0
+        else:
+            stock_dict["short_surge_dummy_streak"] = _infer_short_surge_dummy_streak_from_df(short_data)
+
+        active_short_rows = short_data[short_data["매도가"].isna()].copy()
+        prev_short_rounds = dict(short_rounds)
+        new_short_rounds = {}
+        used_prev_short_keys = set()
+
+        if not active_short_rows.empty:
+            active_short_rows["_buy_price_num"] = pd.to_numeric(active_short_rows["매수가"], errors="coerce").fillna(0.0)
+            active_short_rows["_orig_idx"] = active_short_rows.index
+            active_short_rows = active_short_rows.sort_values(by=["_buy_price_num", "_orig_idx"], ascending=[True, True])
+
+            for seq_idx, (idx, row) in enumerate(active_short_rows.iterrows(), start=1):
+                old_r_num = int(row["차수"]) if pd.notna(row["차수"]) else seq_idx
+                new_r_num = seq_idx
+                if old_r_num != new_r_num:
+                    df.loc[idx, "차수"] = new_r_num
+                    excel_updated = True
+
+                r_key = str(new_r_num)
+                entry_price = float(row["매수가"])
+                qty = float(row["수량"])
+                short_target_price = entry_price * (1.0 - SHORT_SELL_PROFIT_PCT)
+                short_sl_price = (entry_price * (1.0 + SHORT_HARD_STOP_LOSS_PCT)) if SHORT_HARD_STOP_LOSS_PCT > 0 else 0.0
+                is_dummy = _to_bool_safe(row.get("더미여부", False))
+                excel_dummy_reason = _clean_dummy_reason(row.get("더미사유", "")) if is_dummy else ""
+
+                raw_date = row.get("날짜", None)
+                if isinstance(raw_date, pd.Timestamp):
+                    buy_date_str = raw_date.strftime("%Y-%m-%d")
+                elif raw_date is not None and not pd.isna(raw_date):
+                    s_dt = str(raw_date).strip()
+                    buy_date_str = "" if s_dt.lower() in ("nat", "nan", "none", "") else s_dt[:10]
+                else:
+                    buy_date_str = ""
+
+                matched_prev = None
+                old_key = str(old_r_num)
+                if old_key in prev_short_rounds and old_key not in used_prev_short_keys:
+                    p_info = prev_short_rounds[old_key]
+                    p_init_qty = float(p_info.get("initial_quantity", p_info.get("quantity", 0.0)) or 0.0)
+                    p_rem_qty = float(p_info.get("quantity", 0.0) or 0.0)
+                    p_is_dummy = bool(p_info.get("is_dummy", False))
+                    if p_is_dummy == is_dummy and abs(float(p_info.get("buy_price", 0.0)) - entry_price) < 0.05 and (abs(p_init_qty - qty) < 0.02 or abs(p_rem_qty - qty) < 0.02):
+                        matched_prev = p_info
+                        used_prev_short_keys.add(old_key)
+                if matched_prev is None:
+                    for pk, p_info in prev_short_rounds.items():
+                        if pk in used_prev_short_keys:
+                            continue
+                        p_init_qty = float(p_info.get("initial_quantity", p_info.get("quantity", 0.0)) or 0.0)
+                        p_rem_qty = float(p_info.get("quantity", 0.0) or 0.0)
+                        p_is_dummy = bool(p_info.get("is_dummy", False))
+                        if p_is_dummy == is_dummy and abs(float(p_info.get("buy_price", 0.0)) - entry_price) < 0.05 and (abs(p_init_qty - qty) < 0.02 or abs(p_rem_qty - qty) < 0.02):
+                            matched_prev = p_info
+                            used_prev_short_keys.add(pk)
+                            break
+
+                if matched_prev is not None:
+                    prev_stage = int(matched_prev.get("stage", 1))
+                    init_qty = float(matched_prev.get("initial_quantity", qty) or qty)
+                    prev_part1_qty = float(matched_prev.get("part1_sold_qty", 0.0) or 0.0)
+                    calc_rem = round(max(0.0, init_qty - prev_part1_qty), 8)
+                    if prev_part1_qty > 0:
+                        effective_qty = float(matched_prev.get("quantity", calc_rem)) if matched_prev.get("quantity") is not None else calc_rem
+                    else:
+                        effective_qty = qty
+                    prev_pres = float(matched_prev.get("preservation_line", short_target_price) or short_target_price)
+                    new_short_rounds[r_key] = {
+                        "side": "SHORT",
+                        "stage": prev_stage,
+                        "is_dummy": is_dummy,
+                        "dummy_reason": (excel_dummy_reason or _clean_dummy_reason(matched_prev.get("dummy_reason", ""))) if is_dummy else "",
+                        "buy_date": buy_date_str or str(matched_prev.get("buy_date", "") or ""),
+                        "buy_price": entry_price,
+                        "initial_quantity": init_qty,
+                        "quantity": effective_qty,
+                        "part1_sold_qty": prev_part1_qty,
+                        "part1_sold_price": matched_prev.get("part1_sold_price", None),
+                        "part1_sold_pct": matched_prev.get("part1_sold_pct", None),
+                        "part1_sold_at": matched_prev.get("part1_sold_at", None),
+                        "part1_pool_saved_ratio": float(matched_prev.get("part1_pool_saved_ratio", 0.0) or 0.0),
+                        "target_price": short_target_price,
+                        "preservation_line": prev_pres,
+                        "stop_loss_price": short_sl_price,
+                        "stage2_entered_at": matched_prev.get("stage2_entered_at", None),
+                        "surge_cycle_active": (
+                            (bool(matched_prev.get("surge_cycle_active")) if "surge_cycle_active" in matched_prev else False)
+                            if (is_dummy and _is_short_surge_dummy_reason(excel_dummy_reason or matched_prev.get("dummy_reason", "")))
+                            else False
+                        ),
+                    }
+                else:
+                    new_short_rounds[r_key] = {
+                        "side": "SHORT",
+                        "stage": 1,
+                        "is_dummy": is_dummy,
+                        "dummy_reason": excel_dummy_reason if is_dummy else "",
+                        "buy_date": buy_date_str,
+                        "buy_price": entry_price,
+                        "initial_quantity": qty,
+                        "quantity": qty,
+                        "part1_sold_qty": 0.0,
+                        "part1_sold_price": None,
+                        "part1_sold_pct": None,
+                        "part1_sold_at": None,
+                        "part1_pool_saved_ratio": 0.0,
+                        "target_price": short_target_price,
+                        "preservation_line": short_target_price,
+                        "stop_loss_price": short_sl_price,
+                        "stage2_entered_at": None,
+                        "surge_cycle_active": False,
+                    }
+
+        active_short_surge_n = count_active_short_surge_cycle_rounds(new_short_rounds)
+        expected_short_streak = min(max_short_s, active_short_surge_n) if max_short_s > 0 else active_short_surge_n
+        try:
+            saved_short_streak = int(stock_dict.get("short_surge_dummy_streak", 0) or 0)
+        except Exception:
+            saved_short_streak = 0
+        if saved_short_streak != expected_short_streak:
+            stock_dict["short_surge_dummy_streak"] = expected_short_streak
+            stock_dict["short_surge_dummy_updated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+            stock_dict["short_surge_dummy_last_note"] = f"활성 급등더미 {active_short_surge_n}개 기준 카운터 자가 보정 ({saved_short_streak} -> {expected_short_streak})"
+
+        stock_dict["short_rounds"] = new_short_rounds
+
         if excel_updated:
             try:
                 매매기록저장(df)
@@ -977,6 +1333,8 @@ def sync_round_state_from_excel(df, stock_code):
                 print(f"[차수 정렬 엑셀 자동 보정 저장 실패] {e}")
     else:
         stock_dict.setdefault("crash_dummy_streak", 0)
+        stock_dict.setdefault("short_surge_dummy_streak", 0)
+        stock_dict.setdefault("short_rounds", {})
 
     save_round_state(state)
     return state
@@ -1081,8 +1439,117 @@ def has_active_stage2_rounds(stock_code):
     return any(int(r.get("stage", 1)) == 2 for r in rounds_dict.values())
 
 
+def update_short_round_stage(
+    stock_code,
+    round_number,
+    stage,
+    preservation_line=None,
+    target_price=None,
+    stop_loss_price=None,
+    buy_price=None,
+    quantity=None,
+    initial_quantity=None,
+    part1_sold_qty=None,
+    part1_sold_price=None,
+    part1_sold_pct=None,
+    part1_sold_at=None,
+    buy_date=None,
+    part1_pool_saved_ratio=None,
+    is_dummy=None,
+    dummy_reason=None,
+    surge_cycle_active=None,
+):
+    state = load_round_state()
+    stock_dict = state.setdefault(stock_code, {})
+    stock_dict.setdefault("offset_pool_usdt", 0.0)
+    stock_dict.setdefault("offset_total_used_usdt", 0.0)
+    stock_dict.setdefault("short_surge_dummy_streak", 0)
+    short_rounds = stock_dict.setdefault("short_rounds", {})
+    r_key = str(int(round_number))
+    r_info = short_rounds.setdefault(r_key, {})
+
+    r_info["side"] = "SHORT"
+    r_info["stage"] = int(stage)
+    if preservation_line is not None:
+        r_info["preservation_line"] = float(preservation_line)
+    if target_price is not None:
+        r_info["target_price"] = float(target_price)
+    if stop_loss_price is not None:
+        r_info["stop_loss_price"] = float(stop_loss_price)
+    if buy_price is not None:
+        r_info["buy_price"] = float(buy_price)
+    if quantity is not None:
+        r_info["quantity"] = float(quantity)
+    if initial_quantity is not None:
+        r_info["initial_quantity"] = float(initial_quantity)
+    if part1_sold_qty is not None:
+        r_info["part1_sold_qty"] = float(part1_sold_qty)
+    if part1_sold_price is not None:
+        r_info["part1_sold_price"] = float(part1_sold_price)
+    if part1_sold_pct is not None:
+        r_info["part1_sold_pct"] = float(part1_sold_pct)
+    if part1_sold_at is not None:
+        r_info["part1_sold_at"] = str(part1_sold_at)
+    if buy_date is not None:
+        r_info["buy_date"] = str(buy_date)
+    if part1_pool_saved_ratio is not None:
+        r_info["part1_pool_saved_ratio"] = float(part1_pool_saved_ratio)
+    if is_dummy is not None:
+        r_info["is_dummy"] = bool(is_dummy)
+    if dummy_reason is not None:
+        r_info["dummy_reason"] = _clean_dummy_reason(dummy_reason)
+    if surge_cycle_active is not None:
+        r_info["surge_cycle_active"] = bool(surge_cycle_active)
+    if stage == 2 and not r_info.get("stage2_entered_at"):
+        r_info["stage2_entered_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+
+    save_round_state(state)
+    return r_info
+
+
+def remove_short_round_from_state(stock_code, round_number):
+    state = load_round_state()
+    r_key = str(int(round_number))
+    if stock_code in state and "short_rounds" in state[stock_code]:
+        if r_key in state[stock_code]["short_rounds"]:
+            del state[stock_code]["short_rounds"][r_key]
+            save_round_state(state)
+
+
+def has_active_intraday_watch_targets(stock_code):
+    """
+    일반 5분 크론탭 턴에 실시간 시세 감시가 필요한지 판정합니다.
+    1) 롱 stage == 2 차수 존재
+    2) (ENABLE_SHORT_STRATEGY=True 시) 숏 stage == 2 차수 존재
+    3) (ENABLE_SHORT_STRATEGY=True & SHORT_HARD_STOP_LOSS_PCT > 0 시) 미청산 숏(급등더미 제외) 존재 → 장중 -15% 비상 하드손절 감시
+    """
+    df = 매매기록불러오기()
+    state = sync_round_state_from_excel(df, stock_code)
+    stock_state = state.get(stock_code, {})
+    long_rounds = stock_state.get("rounds", {})
+    if any(int(r.get("stage", 1)) == 2 for r in long_rounds.values()):
+        return True
+    if ENABLE_SHORT_STRATEGY:
+        short_rounds = stock_state.get("short_rounds", {})
+        if any(int(r.get("stage", 1)) == 2 for r in short_rounds.values()):
+            return True
+        if float(SHORT_HARD_STOP_LOSS_PCT or 0.0) > 0.0:
+            for r in short_rounds.values():
+                is_surge_dum = bool(r.get("is_dummy", False)) and _is_short_surge_dummy_reason(r.get("dummy_reason", ""))
+                if not is_surge_dum and float(r.get("quantity", 0.0) or 0.0) > 0.0:
+                    return True
+    return False
+
+
 # =========================
 # ✅ 최초 투자금 (USDT) — 종목별 첫 매수 기준금액. 여기서만 수정하세요.
+#   - 전 차수 풀가동 유닛(20분할): 롱 15차(일반10+1.5배5 = 17.5유닛) + 숏 4차×0.5배(2.0유닛) = 19.5유닛
+#   - 전용 배정 시드별 권장 INITIAL_INVEST_USDT (원금 ÷ 20):
+#       ·  1,000 USDT →  50 USDT (숏 1회  25.0 USDT)
+#       ·  1,500 USDT →  75 USDT (숏 1회  37.5 USDT)
+#       ·  2,000 USDT → 100 USDT (숏 1회  50.0 USDT)
+#       ·  3,000 USDT → 150 USDT (숏 1회  75.0 USDT, 기본값)
+#       · 10,000 USDT → 500 USDT (숏 1회 250.0 USDT)
 # =========================
 INITIAL_INVEST_USDT = 150
 
@@ -1145,7 +1612,7 @@ LOOKBACK_DAYS = 40
 HIGH_DROP_THRESHOLD = 0.40   # 고점대비 하락 판정 (2026-08-06: 0.35 → 0.40)
 HIGH_DROP_INVEST_MULTIPLIER = 1.5   # 하락시 매수 증액 배수 (2026-08-06: 2.0 → 1.5)
 HIGH_DROP_ADJ_WEIGHT = 1.5          # 하락시 복리 조정 가중치 (2026-08-06: 2.0 → 1.5)
-ADJ_DIVISOR = 7.0
+ADJ_DIVISOR = 20.0                  # ★ 복리 조정률 분모 현실화 (기존 7.0 → 20.0: 20분할 계좌 성장률과 1:1 동기화)
 
 SELL_FEE_RATE = 0.0006  # 0.06%
 
@@ -1162,6 +1629,54 @@ STAGE1_PARTIAL_SELL_PCT = 50         # ★ 1차 목표가 통과 시 즉시 분�
                                      #   (예: 50 → 50% 익절 후 50% 2단계, 30 → 30% 익절 후 70% 2단계, 0 → 분할 없이 100% 2단계, 100 → 100% 즉시 전량 익절)
                                      #   ※ 50(백분율) 또는 0.50(비율) 모두 자동 인식합니다.
 STAGE2_BRIEFING_INTERVAL_HOURS = 0   # 2단계 진입 차수 보유 시 정기 브리핑 발송 간격 (시간 단위, 0 이하 설정 시 비활성화 → 새벽 일일 점검 1회만 발송)
+
+# =========================
+# ✅ 조건부 오사떨팔 (Short) 양방향 확장 설정 (7~13차 가동범위 + 적극적 구제 부스터형 + 3대 자금 관리)
+# =========================
+ENABLE_SHORT_STRATEGY = True                # ★ 양방향 오사떨팔(Short) 마스터 토글 (False 시 기존 롱 단독 동작)
+SHORT_POSITION_SIDE = "short"               # Bitget Hedge Mode 숏 포지션 방향
+
+# 1) 히스테리시스 스위치 & 롱 차수 가동 범위 (시작 7차 ~ 상한 13차)
+SHORT_SWITCH_ON_LONG_ROUNDS = 7             # ★ 시작 차수: 롱 브레이크 차수(실매수+잔고더미) >= 7개일 때 스위치 ON
+SHORT_SWITCH_MAX_LONG_ROUNDS = 13           # ★ 최대 가동 상한: 롱 브레이크 차수 > 13개(14~15차 극단 바닥 구간) 도달 시 신규 숏 하드 차단 (0 이하 비활성)
+SHORT_SWITCH_ON_UNDERWATER_ROUNDS = 3       # 보조 조건 ②: 진입가 대비 -12% 이하 깊은 물림 실매수 롱 >= 3개일 때 스위치 ON (단, 롱 브레이크 <= 13차 이내에서만 가동; 0 이하 비활성)
+SHORT_SWITCH_UNDERWATER_DROP_PCT = 0.12     # 깊은 물림 판정 낙폭 기준 (-12.0%)
+SHORT_SWITCH_ON_RESCUE_WAITING = True       # 보조 조건 ③: 41일+ 구제 모드(rescue_mode) 실매수 롱 >= 1개일 때 스위치 ON (단, 롱 브레이크 <= 13차 이내에서만 가동)
+SHORT_SWITCH_OFF_LONG_ROUNDS = 4            # 꺼짐 기준: 보조 조건 ②·③이 모두 해소되고 롱 브레이크 차수 <= 4개 이하로 줄면 스위치 OFF
+
+# 2) 하락 추세(역배열 레짐) 필수 필터
+SHORT_REQUIRE_BEAR_MA_ALIGNMENT = True      # True: 현재가 < 일봉 20MA < 일봉 50MA 완전 역배열일 때만 신규 숏 진입 허용
+SHORT_BEAR_FAST_MA = 20                     # 단기 추세 이평선 (일봉 20MA)
+SHORT_BEAR_SLOW_MA = 50                     # 중기 추세 이평선 (일봉 50MA)
+
+# 3) 오사 (Short 진입) 기준 & 차수/자금 보호 설정
+SHORT_DAILY_DIRECTION_FILTER = True         # 전일 종가 대비 상승(daily_change > 0%) 필수 필터 (갭하락 후 양봉 오진입 차단)
+SHORT_BUY_RISE_PCT = 0.030                  # 당일 시가 대비 +3.0% 이상 상승 시 숏 진입
+SHORT_PREV_CLOSE_RISE_PCT = 0.045           # 전일 종가 대비 +4.5% 이상 상승 시 숏 진입 (시가 조건과 OR)
+SHORT_MAX_ACTIVE_ROUNDS = 4                 # 최대 동시 보유 허용 숏 차수 (실숏 + 잔고부족 더미 숏 기준, 전략적 급등 더미는 4회 상한에서 제외)
+SHORT_INVEST_RATIO = 0.5                    # ★ 자금해법 ①: 롱 기본 투자금 대비 숏 1회 진입 배수 (0.5 = 절반 금액, 4차수 합산 2.0유닛)
+SHORT_RESERVE_LONG_UNITS = 2.0              # ★ 자금해법 ③: 롱 바닥 매수 보호용 최소 예비금 (가용잔고 >= 숏주문액 + 롱기본금×2.0 일 때만 실숏 실행, 0 이하 비활성)
+
+# 4) 급등률 트리거 기반 전략적 더미 숏 (적극적 구제 부스터형 기본 채택: False / 보수형 전환 시 True)
+ENABLE_SHORT_SURGE_DUMMY = False            # ★ 적극적 구제 부스터형 기본값(False: 하락장 장대양봉 반등도 즉시 실숏 타격 / True 설정 시 2회 더미 회피)
+SHORT_SURGE_MAX_STREAK = 2                  # ENABLE_SHORT_SURGE_DUMMY=True 시 연속 급등 최대 2회 더미 방어 (0 이하 무제한)
+SHORT_SURGE_OPEN_RISE_PCT = 0.060           # 급등 기준 ①: 당일 시가 대비 +6.0% 이상 급등
+SHORT_SURGE_PREV_CLOSE_RISE_PCT = 0.080     # 급등 기준 ②: 전일 종가 대비 +8.0% 이상 급등
+SHORT_SURGE_DUMMY_SKIP_STAGE2 = True        # 급등 더미는 1차 목표 도달 시 2단계 생략 즉시 100% 가상 청산
+
+# 5) 떨팔 (Short 익절) & V자 반등 대비 2중 손절 안전벨트
+SHORT_SELL_PROFIT_PCT = 0.035               # 0~13일 정상 구간 1차 익절 목표 (-3.5% 하락: 진입가 × 0.965)
+SHORT_STEPDOWN_BREAKEVEN_START_DAYS = 14    # 14~20일 본전 탈출 구간 시작 경과일
+SHORT_STEPDOWN_BREAKEVEN_PCT = 0.002        # 본전 탈출 목표 (-0.2% 하락: 진입가 × 0.998)
+SHORT_MAX_HOLD_DAYS = 20                    # 20일 도달 시 장기 보유 방지 타임컷 청산 (무손절 구제모드 미적용)
+SHORT_HARD_STOP_LOSS_PCT = 0.15             # ★ V자 반등 방어 ①: 진입가 대비 +15.0% 역행(손실 -15%) 시 5분 감시 즉시 손절
+SHORT_REGIME_EXIT_MA_MULT = 1.02            # ★ V자 반등 방어 ②: 일일 점검 시 현재가 >= 일봉 20MA × 1.02 돌파 시 추세전환 일괄 청산
+SHORT_PRESERVATION_LINE_MULTIPLIER = 1.002  # 숏 2단계 보존선 반등 방어 계수 (현재가 >= 보존선 × 1.002 시 방어 청산)
+
+# 6) 구제 적립금(offset_pool_usdt) 연동 및 복리 격리
+SHORT_PROFIT_TO_OFFSET_RATIO = 1.0          # 물린 롱(구제 대기 또는 -12% 이하) 존재 시 숏 순수익의 구제 적립금 적립 비율 (100%)
+SHORT_LOSS_COVER_FROM_OFFSET_POOL = True    # 숏 손절 발생 시 기존 적립된 offset_pool_usdt 잔액에서 우선 상계 기록
+SHORT_AFFECT_NEXT_INVEST = False            # 숏 손익의 투자금 시트(다음투자금) 복리 반영 여부 (False 권장: 롱 복리 엔진 보호)
 
 def get_stage1_partial_sell_config():
     """
@@ -1516,12 +2031,16 @@ def 매매기록불러오기():
             df["더미여부"] = df["더미여부"].apply(_to_bool_safe)
         if "더미사유" in df.columns:
             df["더미사유"] = df["더미사유"].apply(_clean_dummy_reason)
+        if "포지션" not in df.columns:
+            df["포지션"] = "LONG"
+        else:
+            df["포지션"] = df["포지션"].apply(_norm_position_side)
 
     except FileNotFoundError:
         print("매매 기록 파일이 없습니다.")
-        df = pd.DataFrame(columns=["차수", "날짜", "종목", "매수가", "수량", "고점대비하락조건", "매도가", "매도일", "매도수량", "더미여부", "더미사유"])
+        df = pd.DataFrame(columns=["차수", "날짜", "종목", "포지션", "매수가", "수량", "고점대비하락조건", "매도가", "매도일", "매도수량", "더미여부", "더미사유"])
     except Exception:
-        df = pd.DataFrame(columns=["차수", "날짜", "종목", "매수가", "수량", "고점대비하락조건", "매도가", "매도일", "매도수량", "더미여부", "더미사유"])
+        df = pd.DataFrame(columns=["차수", "날짜", "종목", "포지션", "매수가", "수량", "고점대비하락조건", "매도가", "매도일", "매도수량", "더미여부", "더미사유"])
     return df
 
 
@@ -1532,6 +2051,10 @@ def 매매기록저장(df):
         df["더미여부"] = df["더미여부"].apply(_to_bool_safe)
     if "더미사유" in df.columns:
         df["더미사유"] = df["더미사유"].apply(_clean_dummy_reason)
+    if "포지션" not in df.columns:
+        df["포지션"] = "LONG"
+    else:
+        df["포지션"] = df["포지션"].apply(_norm_position_side)
 
     if os.path.exists(FILENAME):
         wb = load_workbook(FILENAME)
@@ -1589,12 +2112,19 @@ def _실현손익_시리즈(df):
     else:
         net_sell = pd.Series(float("nan"), index=closed.index)
 
+    side_s = closed["포지션"].apply(_norm_position_side) if "포지션" in closed.columns else pd.Series("LONG", index=closed.index)
+    is_short_s = (side_s == "SHORT")
+
     missing_net = net_sell.isna()
     if missing_net.any():
         raw_sell = pd.to_numeric(closed["매도가"], errors="coerce")
-        net_sell = net_sell.where(~missing_net, raw_sell * (1.0 - SELL_FEE_RATE))
+        fallback_net = raw_sell.where(~is_short_s, raw_sell * (1.0 + SELL_FEE_RATE))
+        fallback_net = fallback_net.where(is_short_s, raw_sell * (1.0 - SELL_FEE_RATE))
+        net_sell = net_sell.where(~missing_net, fallback_net)
 
-    closed["실현손익"] = (net_sell - buy) * sell_qty
+    long_pnl = (net_sell - buy) * sell_qty
+    short_pnl = (buy - net_sell) * sell_qty
+    closed["실현손익"] = long_pnl.where(~is_short_s, short_pnl)
     closed["매도일"] = pd.to_datetime(closed["매도일"], errors="coerce")
     closed = closed[closed["매도일"].notna() & closed["실현손익"].notna()]
     return closed[["매도일", "실현손익"]]
@@ -1795,15 +2325,85 @@ def count_active_round_breakdown(active_rows) -> dict:
 
 def 가능다음차수(stock_data):
     """
-    빈 차수 없이 1~N차 앞당김 + 맨 뒤 차수 추가 방식:
+    빈 차수 없이 1~N차 앞당김 + 맨 뒤 차수 추가 방식(LONG 전용):
     - 브레이크 카운트(실매수 + 잔고부족 더미, 급락 더미 제외)가 MAX_ACTIVE_ROUNDS 미만이면
       전체 미매도 차수 + 1(total_cnt + 1)을 반환하여 차수 번호 중복을 방지합니다.
     """
     if stock_data is None or stock_data.empty:
         return 1
+    if "포지션" in stock_data.columns:
+        stock_data = stock_data[stock_data["포지션"].apply(_norm_position_side) == "LONG"]
+    if stock_data.empty:
+        return 1
     active_rows = stock_data[stock_data["매도가"].isna()]
     breakdown = count_active_round_breakdown(active_rows)
     if breakdown["brake_cnt"] < MAX_ACTIVE_ROUNDS:
+        return breakdown["total_cnt"] + 1
+    return None
+
+
+def count_active_short_round_breakdown(active_short_rows) -> dict:
+    """
+    미청산 숏(SHORT) 보유 차수를 실숏 / 잔고부족 더미 / 급등 더미로 분류합니다.
+    - 전략적 급등 더미(더미여부=True & 더미사유가 '급등더미'로 시작)는 4회 상한(brake_cnt)에서 제외합니다.
+    - brake_cnt = real_cnt + funds_dummy_cnt
+    """
+    if active_short_rows is None or active_short_rows.empty:
+        return {
+            "total_cnt": 0,
+            "real_cnt": 0,
+            "dummy_cnt": 0,
+            "funds_dummy_cnt": 0,
+            "surge_dummy_cnt": 0,
+            "brake_cnt": 0,
+        }
+
+    total_cnt = len(active_short_rows)
+    has_dummy_col = "더미여부" in active_short_rows.columns
+    has_reason_col = "더미사유" in active_short_rows.columns
+
+    real_cnt = 0
+    funds_dummy_cnt = 0
+    surge_dummy_cnt = 0
+
+    for _, row in active_short_rows.iterrows():
+        is_dum = _to_bool_safe(row.get("더미여부", False)) if has_dummy_col else False
+        if not is_dum:
+            real_cnt += 1
+        else:
+            d_reason = _clean_dummy_reason(row.get("더미사유", "")) if has_reason_col else ""
+            if d_reason.startswith("급등더미"):
+                surge_dummy_cnt += 1
+            else:
+                funds_dummy_cnt += 1
+
+    return {
+        "total_cnt": total_cnt,
+        "real_cnt": real_cnt,
+        "dummy_cnt": funds_dummy_cnt + surge_dummy_cnt,
+        "funds_dummy_cnt": funds_dummy_cnt,
+        "surge_dummy_cnt": surge_dummy_cnt,
+        "brake_cnt": real_cnt + funds_dummy_cnt,
+    }
+
+
+def 가능다음숏차수(stock_data, allow_overflow=False):
+    """
+    숏(SHORT) 포지션 다음 차수 산출:
+    - 브레이크 카운트(실숏 + 잔고부족 더미, 전략적 급등 더미 제외) < SHORT_MAX_ACTIVE_ROUNDS(4) 이면 total_cnt + 1 반환
+    - 급등 더미가 보유 중이어도 실숏 4회 진입을 잠식하지 않으며, total_cnt + 1로 차수 충돌을 방지합니다.
+    """
+    if stock_data is None or stock_data.empty:
+        return 1
+    if "포지션" in stock_data.columns:
+        stock_data = stock_data[stock_data["포지션"].apply(_norm_position_side) == "SHORT"]
+    else:
+        return 1
+    if stock_data.empty:
+        return 1
+    active_rows = stock_data[stock_data["매도가"].isna()]
+    breakdown = count_active_short_round_breakdown(active_rows)
+    if breakdown["brake_cnt"] < SHORT_MAX_ACTIVE_ROUNDS or allow_overflow:
         return breakdown["total_cnt"] + 1
     return None
 
@@ -1978,6 +2578,235 @@ def evaluate_buy_condition(
     }
 
 
+def evaluate_short_surge_trigger(open_price, current_price, prev_close=None):
+    """
+    당일 시가 대비 급등률(SHORT_SURGE_OPEN_RISE_PCT) OR 전일 종가 대비 급등률(SHORT_SURGE_PREV_CLOSE_RISE_PCT)을 판정합니다.
+    반환: (is_surge, reason_str, open_rise_pct, prev_rise_pct)
+    """
+    open_f = float(open_price) if (open_price is not None and not _값이_비정상(open_price)) else 0.0
+    curr_f = float(current_price) if (current_price is not None and not _값이_비정상(current_price)) else 0.0
+    prev_f = float(prev_close) if (prev_close is not None and not _값이_비정상(prev_close)) else 0.0
+
+    open_rise_ratio = ((curr_f - open_f) / open_f) if open_f > 0 else 0.0
+    prev_rise_ratio = ((curr_f - prev_f) / prev_f) if prev_f > 0 else 0.0
+
+    open_thr = _norm_pct_ratio(SHORT_SURGE_OPEN_RISE_PCT)
+    prev_thr = _norm_pct_ratio(SHORT_SURGE_PREV_CLOSE_RISE_PCT)
+
+    hit_open = (open_thr > 0.0 and open_f > 0.0 and open_rise_ratio >= open_thr)
+    hit_prev = (prev_thr > 0.0 and prev_f > 0.0 and prev_rise_ratio >= prev_thr)
+    is_surge = bool(hit_open or hit_prev)
+
+    open_rise_pct = open_rise_ratio * 100.0
+    prev_rise_pct = (prev_rise_ratio * 100.0) if prev_f > 0 else None
+
+    if hit_open and hit_prev:
+        reason_str = (
+            f"당일 시가대비 +{open_rise_pct:.2f}%(기준 +{open_thr*100:.1f}%) & "
+            f"전일종가({prev_f:.2f})대비 +{prev_rise_pct:.2f}%(기준 +{prev_thr*100:.1f}%) 급등"
+        )
+    elif hit_open:
+        reason_str = f"당일 시가대비 +{open_rise_pct:.2f}% 급등 (기준 +{open_thr*100:.1f}%)"
+    elif hit_prev:
+        reason_str = f"전일종가({prev_f:.2f}) 대비 +{prev_rise_pct:.2f}% 급등 (기준 +{prev_thr*100:.1f}%)"
+    else:
+        prev_part = f", 전일비 {prev_rise_pct:+.2f}%" if prev_rise_pct is not None else ""
+        reason_str = f"급등 기준 미달 (시가대비 {open_rise_pct:+.2f}%{prev_part})"
+
+    return is_surge, reason_str, open_rise_pct, prev_rise_pct
+
+
+def evaluate_short_entry_condition(
+    open_price,
+    current_price,
+    prev_close=None,
+    open_rise_pct=None,
+    prev_close_rise_pct=None,
+    direction_filter=None,
+) -> dict:
+    """
+    오사(Short 진입) 1차 조건 판정기:
+    1) (direction_filter=True & prev_close 유효 시 필수) 전일 종가 대비 상승(현재가 > 전일 종가)
+    2) OR 조건:
+       - 조건 ①: 당일 양봉 >= +open_rise_pct (현재가 >= 시가 × (1 + open_rise_pct))
+       - 조건 ②: 전일 종가 대비 >= +prev_close_rise_pct (현재가 >= 전일 종가 × (1 + prev_close_rise_pct))
+    """
+    o_pct = SHORT_BUY_RISE_PCT if open_rise_pct is None else open_rise_pct
+    p_pct = SHORT_PREV_CLOSE_RISE_PCT if prev_close_rise_pct is None else prev_close_rise_pct
+    d_filt = SHORT_DAILY_DIRECTION_FILTER if direction_filter is None else direction_filter
+
+    open_f = float(open_price) if (open_price is not None and not _값이_비정상(open_price)) else 0.0
+    curr_f = float(current_price) if (current_price is not None and not _값이_비정상(current_price)) else 0.0
+    prev_f = float(prev_close) if (prev_close is not None and not _값이_비정상(prev_close)) else 0.0
+
+    open_thr = _norm_pct_ratio(o_pct)
+    prev_thr = _norm_pct_ratio(p_pct)
+
+    open_target = (open_f * (1.0 + open_thr)) if (open_f > 0.0 and open_thr > 0.0) else (open_f if open_f > 0.0 else None)
+    prev_close_target = (prev_f * (1.0 + prev_thr)) if (prev_f > 0.0 and prev_thr > 0.0) else None
+
+    open_change_pct = (((curr_f - open_f) / open_f) * 100.0) if (open_f > 0.0 and curr_f > 0.0) else 0.0
+    daily_change_pct = (((curr_f - prev_f) / prev_f) * 100.0) if (prev_f > 0.0 and curr_f > 0.0) else None
+
+    hit_open = bool(open_f > 0.0 and curr_f > 0.0 and curr_f >= open_f * (1.0 + open_thr))
+    hit_prev_close = bool(prev_f > 0.0 and curr_f > 0.0 and prev_thr > 0.0 and curr_f >= prev_f * (1.0 + prev_thr))
+
+    blocked_by_direction = bool(d_filt and prev_f > 0.0 and curr_f <= prev_f)
+    is_met = False if blocked_by_direction else bool(hit_open or hit_prev_close)
+
+    formula_parts = [f"현재가 ≥ 시가×{(1.0 + open_thr):.3f}"]
+    if prev_thr > 0.0:
+        formula_parts.append(f"전일종가×{(1.0 + prev_thr):.3f}")
+    or_expr = " OR ".join(formula_parts)
+    condition_formula = f"전일비 > 0% & ({or_expr})" if (d_filt and prev_f > 0.0) else or_expr
+
+    if blocked_by_direction:
+        ignored_note = f", 당일양봉 {open_change_pct:+.2f}% 무시" if hit_open else ""
+        reason_summary = f"전일비 하락/보합으로 숏 진입 차단(전일비 {daily_change_pct:+.2f}% <= 0.0%{ignored_note})"
+    elif is_met:
+        if hit_open and hit_prev_close:
+            reason_summary = (
+                f"당일 양봉({open_change_pct:+.2f}% ≥ +{open_thr*100:.1f}%) & "
+                f"전일비 급등({daily_change_pct:+.2f}% ≥ +{prev_thr*100:.1f}%) 동시 충족"
+            )
+        elif hit_open:
+            daily_note = f", 전일비 {daily_change_pct:+.2f}%" if daily_change_pct is not None else ""
+            reason_summary = f"당일 양봉 충족({open_change_pct:+.2f}% ≥ +{open_thr*100:.1f}%{daily_note})"
+        else:
+            reason_summary = f"전일비 상승 충족({daily_change_pct:+.2f}% ≥ +{prev_thr*100:.1f}%, 시가대비 {open_change_pct:+.2f}%)"
+    else:
+        if daily_change_pct is not None and prev_thr > 0.0:
+            reason_summary = (
+                f"당일 양봉 미달({open_change_pct:+.2f}% < +{open_thr*100:.1f}%) & "
+                f"전일비 상승 미달({daily_change_pct:+.2f}% < +{prev_thr*100:.1f}%)"
+            )
+        else:
+            reason_summary = f"당일 양봉 미달({open_change_pct:+.2f}% < +{open_thr*100:.1f}%)"
+
+    return {
+        "is_met": is_met,
+        "blocked_by_direction": blocked_by_direction,
+        "hit_open": hit_open,
+        "hit_prev_close": hit_prev_close,
+        "open_target": open_target,
+        "prev_close_target": prev_close_target,
+        "open_change_pct": open_change_pct,
+        "daily_change_pct": daily_change_pct,
+        "condition_formula": condition_formula,
+        "reason_summary": reason_summary,
+    }
+
+
+def get_short_target_profile(held_days):
+    """
+    숏(오사떨팔) 보유 경과일(held_days)에 따른 목표 수익률 및 청산 단계 프로필을 반환합니다.
+    반환: (target_pct, allow_stage2, is_timecut, phase_label)
+    """
+    d = max(0, int(held_days))
+    max_days = max(int(SHORT_STEPDOWN_BREAKEVEN_START_DAYS), int(SHORT_MAX_HOLD_DAYS))
+    if d < int(SHORT_STEPDOWN_BREAKEVEN_START_DAYS):
+        return float(SHORT_SELL_PROFIT_PCT), True, False, f"정상(-{SHORT_SELL_PROFIT_PCT*100:.1f}%)"
+    if int(SHORT_MAX_HOLD_DAYS) > 0 and d >= max_days:
+        return float(SHORT_STEPDOWN_BREAKEVEN_PCT), False, True, f"타임컷({max_days}일)"
+    return float(SHORT_STEPDOWN_BREAKEVEN_PCT), False, False, f"본전구간(-{SHORT_STEPDOWN_BREAKEVEN_PCT*100:.1f}%)"
+
+
+def _has_long_rescue_or_underwater(long_rounds_map, current_price=0.0) -> bool:
+    """실매수 롱 중 구제 모드(41일+) 또는 -12% 이하 깊은 물림 차수가 1개 이상 존재하는지 확인합니다."""
+    drop_thr = max(0.0, float(SHORT_SWITCH_UNDERWATER_DROP_PCT or 0.0))
+    curr_f = float(current_price or 0.0)
+    for rv in (long_rounds_map or {}).values():
+        if bool(rv.get("is_dummy", False)):
+            continue
+        if float(rv.get("quantity", 0.0) or 0.0) <= 0.0:
+            continue
+        if bool(rv.get("rescue_mode", False)):
+            return True
+        b_p = float(rv.get("buy_price", 0.0) or 0.0)
+        if curr_f > 0.0 and b_p > 0.0 and drop_thr > 0.0 and curr_f <= b_p * (1.0 - drop_thr):
+            return True
+    return False
+
+
+def _count_long_underwater_and_rescue(long_rounds_map, current_price=0.0):
+    """실매수 롱 차수 중 깊은 물림(-12% 이하) 개수와 구제 모드(41일+) 존재 여부를 반환합니다."""
+    drop_thr = max(0.0, float(SHORT_SWITCH_UNDERWATER_DROP_PCT or 0.0))
+    curr_f = float(current_price or 0.0)
+    underwater_cnt = 0
+    has_rescue = False
+    for rv in (long_rounds_map or {}).values():
+        if bool(rv.get("is_dummy", False)):
+            continue
+        if float(rv.get("quantity", 0.0) or 0.0) <= 0.0:
+            continue
+        if bool(rv.get("rescue_mode", False)):
+            has_rescue = True
+        b_p = float(rv.get("buy_price", 0.0) or 0.0)
+        if curr_f > 0.0 and b_p > 0.0 and drop_thr > 0.0 and curr_f <= b_p * (1.0 - drop_thr):
+            underwater_cnt += 1
+    return underwater_cnt, has_rescue
+
+
+def evaluate_and_update_short_switch(stock_code, long_brake_cnt, underwater_cnt, has_rescue_waiting):
+    """
+    오사떨팔 가동 범위(7~13차) 및 히스테리시스 스위치 상태를 평가·저장합니다.
+    반환: (can_enter_short_window, switch_active, is_over_max_cap, reason_str)
+    """
+    state = load_round_state()
+    stock_dict = state.setdefault(stock_code, {})
+    cur_active = bool(stock_dict.get("short_switch_active", False))
+
+    max_cap = int(SHORT_SWITCH_MAX_LONG_ROUNDS or 0)
+    is_over_max_cap = bool(max_cap > 0 and int(long_brake_cnt) > max_cap)
+
+    on_rounds = int(SHORT_SWITCH_ON_LONG_ROUNDS or 0)
+    off_rounds = int(SHORT_SWITCH_OFF_LONG_ROUNDS or 0)
+    uw_thr = int(SHORT_SWITCH_ON_UNDERWATER_ROUNDS or 0)
+
+    cond_rounds_on = bool(on_rounds > 0 and int(long_brake_cnt) >= on_rounds)
+    cond_uw_on = bool(uw_thr > 0 and int(underwater_cnt) >= uw_thr)
+    cond_rescue_on = bool(SHORT_SWITCH_ON_RESCUE_WAITING and has_rescue_waiting)
+
+    new_active = cur_active
+    reason_str = ""
+
+    if is_over_max_cap:
+        reason_str = (
+            f"롱 보유 차수 상한 구간 도달(브레이크 {long_brake_cnt}차 > 최대 가동 {max_cap}차 "
+            f"→ 극단 바닥 V자 반등 방어 및 롱 매수 재원 보호를 위해 신규 숏 차단)"
+        )
+    elif not cur_active:
+        triggers = []
+        if cond_rounds_on:
+            triggers.append(f"롱 브레이크 {long_brake_cnt}차 ≥ {on_rounds}차")
+        if cond_uw_on:
+            triggers.append(f"깊은 물림 {underwater_cnt}개 ≥ {uw_thr}개")
+        if cond_rescue_on:
+            triggers.append("구제모드 롱 대기 존재")
+        if triggers:
+            new_active = True
+            reason_str = "스위치 ON (" + " & ".join(triggers) + ")"
+        else:
+            reason_str = f"스위치 OFF 유지 (롱 브레이크 {long_brake_cnt}/{on_rounds}차, 물림 {underwater_cnt}개, 구제대기 {'있음' if has_rescue_waiting else '없음'})"
+    else:
+        uw_cleared = (uw_thr <= 0) or (int(underwater_cnt) == 0)
+        rescue_cleared = (not SHORT_SWITCH_ON_RESCUE_WAITING) or (not has_rescue_waiting)
+        if int(long_brake_cnt) <= off_rounds and uw_cleared and rescue_cleared:
+            new_active = False
+            reason_str = f"스위치 OFF 전환 (롱 브레이크 {long_brake_cnt}차 ≤ {off_rounds}차 & 물림·구제 해소)"
+        else:
+            reason_str = f"스위치 ON 유지 (롱 브레이크 {long_brake_cnt}차, 물림 {underwater_cnt}개, 구제대기 {'있음' if has_rescue_waiting else '없음'})"
+
+    stock_dict["short_switch_active"] = bool(new_active)
+    stock_dict["short_switch_max_cap_blocked"] = bool(is_over_max_cap)
+    stock_dict["short_switch_reason"] = reason_str
+    stock_dict["short_switch_updated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+    save_round_state(state)
+
+    can_enter_short_window = bool(new_active and (not is_over_max_cap))
+    return can_enter_short_window, new_active, is_over_max_cap, reason_str
+
+
 # =========================
 def _has_rescue_waiting(rounds_map, exclude_rounds=None):
     """구제 대기 상태(rescue_mode=True, stage=1, 잔여수량>0, 실매수 한정)인 차수가 존재하는지 확인합니다."""
@@ -2033,7 +2862,7 @@ def execute_offset_rescue(exchange, symbol, stock_code, df, current_price, curre
 
         state = sync_round_state_from_excel(df, stock_code)
         rounds_dict = state.get(stock_code, {}).get("rounds", {})
-        stock_data = df[df["종목"] == stock_code]
+        stock_data = df[(df["종목"] == stock_code) & (df["포지션"].apply(_norm_position_side) == "LONG")]
         active_rows = stock_data[stock_data["매도가"].isna()]
         if active_rows.empty:
             break
@@ -2210,6 +3039,7 @@ def execute_offset_rescue(exchange, symbol, stock_code, df, current_price, curre
                 pnl=this_pnl,
                 pnl_pct=this_pct,
                 event="OFFSET_TRIM_PARTIAL",
+                side="LONG",
                 close_all=False,
                 note=f"구제 적립금 부분 상계 (보전 ${used_pool:.2f}, 잔여 {new_rem_qty}주)",
             )
@@ -2256,6 +3086,7 @@ def execute_offset_rescue(exchange, symbol, stock_code, df, current_price, curre
                 pnl=this_pnl,
                 pnl_pct=this_pct,
                 event="OFFSET_TRIM_FULL",
+                side="LONG",
                 close_all=True,
                 note=f"구제 적립금 전량 상계 완결 (보전 ${used_pool:.2f}, 합산수익률 {profit_pct:+.2f}%)",
             )
@@ -2276,7 +3107,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
 
     # 상태 파일 동기화 (기존 엑셀 미매도건 자동 복원 및 차수 앞당김)
     state = sync_round_state_from_excel(df, stock_code)
-    stock_data = df[df["종목"] == stock_code]
+    stock_data = df[(df["종목"] == stock_code) & (df["포지션"].apply(_norm_position_side) == "LONG")]
 
     # ✅ 매도 감시 현재가는 Bitget 실시간 선물 시세 사용
     # (LS증권은 한국 장외 시간대 전산 리셋 시 전일 종가로 초기화되는 왜곡이 발생하여
@@ -2610,6 +3441,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
                             pnl=0.0 if is_dummy else part1_pnl,
                             pnl_pct=part1_profit_pct,
                             event="SELL_DUMMY" if is_dummy else "SELL",
+                            side="LONG",
                             is_dummy=is_dummy,
                             close_all=False,
                             note=(
@@ -2964,6 +3796,7 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
             pnl=0.0 if is_dummy else real_pnl,
             pnl_pct=part2_pct if has_part1 else profit_pct,
             event="SELL_DUMMY" if is_dummy else "SELL",
+            side="LONG",
             is_dummy=is_dummy,
             close_all=True,
             note=sheet_note,
@@ -2983,10 +3816,14 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
     if offset_events:
         state = sync_round_state_from_excel(df, stock_code)
         rounds_dict = state.get(stock_code, {}).get("rounds", {})
-        stock_data = df[df["종목"] == stock_code]
+        stock_data = df[(df["종목"] == stock_code) & (df["포지션"].apply(_norm_position_side) == "LONG")]
 
     # 모든 활성 차수가 청산된 경우에만 급락 더미 카운터 안전 정리 (실매수 단독 익절은 카운터 미변경, 급락더미는 개별 차감)
-    stock_data = df[df["종목"] == stock_code] if (df is not None and not df.empty and "종목" in df.columns) else pd.DataFrame()
+    stock_data = (
+        df[(df["종목"] == stock_code) & (df["포지션"].apply(_norm_position_side) == "LONG")]
+        if (df is not None and not df.empty and "종목" in df.columns)
+        else pd.DataFrame()
+    )
     active_after_sell = 0 if stock_data.empty else len(stock_data[pd.isna(stock_data["매도가"])])
     if (any_sell_completed or offset_events) and active_after_sell == 0:
         if get_crash_dummy_streak(stock_code) > 0:
@@ -3129,6 +3966,16 @@ def 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None,
             cur_crash_s = get_crash_dummy_streak(stock_code)
             if cur_crash_s > 0:
                 pool_footer += f"\n🛡️ 급락 더미 방어 상태: {format_crash_streak(cur_crash_s, compact=False)}"
+        if ENABLE_SHORT_STRATEGY:
+            _st_now = load_round_state().get(stock_code, {})
+            _sw_on = bool(_st_now.get("short_switch_active", False))
+            _sw_cap = bool(_st_now.get("short_switch_max_cap_blocked", False))
+            _sr_dict = _st_now.get("short_rounds", {})
+            _sr_real = sum(1 for rv in _sr_dict.values() if not rv.get("is_dummy"))
+            _sr_dum = sum(1 for rv in _sr_dict.values() if rv.get("is_dummy"))
+            _sw_txt = "상한차단(>13차)" if _sw_cap else ("ON" if _sw_on else "OFF")
+            _sr_txt = f" | 보유 숏: 실{_sr_real}/더미{_sr_dum}" if (_sr_real + _sr_dum) > 0 else ""
+            pool_footer += f"\n{'🟡' if _sw_cap else ('🟢' if _sw_on else '🔴')} 오사떨팔(Short) 스위치: {_sw_txt}{_sr_txt}"
         rounds_detail_str = ("\n🎯 차수별 매도 기준가:\n" + "\n".join(rounds_detail_lines) + pool_footer) if rounds_detail_lines else pool_footer
 
         # 1) 매일 1회 일일 매수 점검 턴 (평일 15:56 ET [썸머타임 자동 반영] 또는 force_buy):
@@ -3184,6 +4031,7 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
         latest_state = load_round_state()
         latest_stock_state = latest_state.get(stock_code, {})
         latest_rounds = latest_stock_state.get("rounds", {})
+        latest_short_rounds = latest_stock_state.get("short_rounds", {})
         has_stage2_now = any(r.get("stage") == 2 for r in latest_rounds.values())
         rescue_cnt = sum(1 for r in latest_rounds.values() if r.get("rescue_mode") and not r.get("is_dummy"))
         real_rounds_cnt = sum(1 for r in latest_rounds.values() if not r.get("is_dummy"))
@@ -3195,6 +4043,16 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
         funds_dummy_rounds_cnt = max(0, int(dummy_rounds_cnt) - int(crash_dummy_rounds_cnt))
         brake_rounds_cnt = int(real_rounds_cnt) + int(funds_dummy_rounds_cnt)
         max_crash_s = get_crash_dummy_max_streak()
+
+        short_real_rounds_cnt = sum(1 for r in latest_short_rounds.values() if not r.get("is_dummy"))
+        short_dummy_rounds_cnt = sum(1 for r in latest_short_rounds.values() if r.get("is_dummy"))
+        short_surge_dummy_rounds_cnt = sum(
+            1 for r in latest_short_rounds.values()
+            if r.get("is_dummy") and _clean_dummy_reason(r.get("dummy_reason", "")).startswith("급등더미")
+        )
+        short_funds_dummy_rounds_cnt = max(0, int(short_dummy_rounds_cnt) - int(short_surge_dummy_rounds_cnt))
+        short_brake_rounds_cnt = int(short_real_rounds_cnt) + int(short_funds_dummy_rounds_cnt)
+
         if ma_status is None:
             is_ma5_broken, prev_close_4h, ma5_4h = get_trend_ma_status(exchange, symbol)
         else:
@@ -3214,6 +4072,17 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
             "crash_dummy_streak": int(get_crash_dummy_streak(stock_code)),
             "crash_dummy_max": int(max_crash_s),
             "crash_dummy_unlimited": bool(max_crash_s == 0),
+            "enable_short_strategy": bool(ENABLE_SHORT_STRATEGY),
+            "short_switch_active": bool(latest_stock_state.get("short_switch_active", False)),
+            "short_switch_max_cap_blocked": bool(latest_stock_state.get("short_switch_max_cap_blocked", False)),
+            "short_real_rounds_cnt": int(short_real_rounds_cnt),
+            "short_dummy_rounds_cnt": int(short_dummy_rounds_cnt),
+            "short_funds_dummy_rounds_cnt": int(short_funds_dummy_rounds_cnt),
+            "short_surge_dummy_rounds_cnt": int(short_surge_dummy_rounds_cnt),
+            "short_brake_rounds_cnt": int(short_brake_rounds_cnt),
+            "enable_short_surge_dummy": bool(ENABLE_SHORT_SURGE_DUMMY),
+            "short_surge_dummy_streak": int(get_short_surge_dummy_streak(stock_code)),
+            "short_contributed_pool_usdt": round(_safe_nonneg_float(latest_stock_state.get("short_contributed_pool_usdt", 0.0), 0.0), 4),
             "trend_riding": {
                 "active": bool(prev_close_4h > 0 and not is_ma5_broken),
                 "stage2_active": bool(has_stage2_now),
@@ -3226,6 +4095,7 @@ def _sync_bot_state_to_sheet(exchange, symbol, stock_code, ma_status=None):
                 "stage1_partial_sell_pct": STAGE1_PARTIAL_SELL_PCT,
             },
             "rounds": latest_rounds,
+            "short_rounds": latest_short_rounds,
         }, strategy_name="떨사오팔")
     except Exception as e:
         print(f"⚠️ [STATE_SYNC] 떨사오팔 상태 동기화 오류(무시): {e}")
@@ -3240,6 +4110,7 @@ def 매수기록(stock_code, round_number, buy_price, quantity, high_drop_condit
         "차수": round_number,
         "날짜": buy_date,
         "종목": stock_code,
+        "포지션": "LONG",
         "매수가": buy_price,
         "수량": quantity,
         "고점대비하락조건": high_drop_condition,
@@ -3406,6 +4277,7 @@ def _record_dummy_buy(
         price=dummy_price,
         amount=dummy_qty,
         event="BUY_DUMMY",
+        side="LONG",
         is_dummy=True,
         note=sheet_note,
     )
@@ -3420,7 +4292,7 @@ def _record_dummy_buy(
 def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None):
     df = 매매기록불러오기()
     sync_round_state_from_excel(df, stock_code)
-    stock_data = df[df["종목"] == stock_code]
+    stock_data = df[(df["종목"] == stock_code) & (df["포지션"].apply(_norm_position_side) == "LONG")]
 
     # ✅ 당일(KST 기준) 이미 매수한 이력이 있는지 사전 점검 (5분 크론탭 급락 시 연속 매수 원천 차단)
     today_str = datetime.now(KST).strftime("%Y-%m-%d")
@@ -3661,6 +4533,7 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
             price=real_buy_price,
             amount=buy_amt,
             event="BUY",
+            side="LONG",
             note=f"떨사 분할 매수 실행 ({buy_eval['reason_summary']}){crash_resume_note} (낙폭률 {drop_rate:.2f}%)"
         )
         _sync_bot_state_to_sheet(exchange, symbol, stock_code)
@@ -3702,6 +4575,768 @@ def 매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None)
 
 
 # =========================
+# ✅ 조건부 오사떨팔 (Short) 진입 기록 · 더미 · 청산 · 진입 로직
+# =========================
+def 숏진입기록(stock_code, round_number, entry_price, quantity, is_dummy=False, dummy_reason="", surge_cycle_active=False):
+    df = 매매기록불러오기()
+    buy_date = datetime.now(KST).strftime("%Y-%m-%d")
+    clean_reason = _clean_dummy_reason(dummy_reason) if is_dummy else ""
+
+    new_data = {
+        "차수": round_number,
+        "날짜": buy_date,
+        "종목": stock_code,
+        "포지션": "SHORT",
+        "매수가": entry_price,
+        "수량": quantity,
+        "고점대비하락조건": False,
+        "매도가": None,
+        "매도일": None,
+        "매도수량": None,
+        "더미여부": bool(is_dummy),
+        "더미사유": clean_reason,
+    }
+
+    df = pd.concat([df, pd.DataFrame([new_data])], ignore_index=True)
+    df["더미여부"] = df["더미여부"].apply(_to_bool_safe)
+    if "더미사유" in df.columns:
+        df["더미사유"] = df["더미사유"].apply(_clean_dummy_reason)
+    if "포지션" in df.columns:
+        df["포지션"] = df["포지션"].apply(_norm_position_side)
+    매매기록저장(df)
+
+    short_target_price = float(entry_price) * (1.0 - SHORT_SELL_PROFIT_PCT)
+    short_sl_price = (float(entry_price) * (1.0 + SHORT_HARD_STOP_LOSS_PCT)) if SHORT_HARD_STOP_LOSS_PCT > 0 else 0.0
+    update_short_round_stage(
+        stock_code,
+        round_number,
+        stage=1,
+        preservation_line=short_target_price,
+        target_price=short_target_price,
+        stop_loss_price=short_sl_price,
+        buy_price=float(entry_price),
+        quantity=float(quantity),
+        initial_quantity=float(quantity),
+        part1_sold_qty=0.0,
+        buy_date=buy_date,
+        part1_pool_saved_ratio=0.0,
+        is_dummy=bool(is_dummy),
+        dummy_reason=clean_reason,
+        surge_cycle_active=bool(is_dummy and _is_short_surge_dummy_reason(clean_reason) and surge_cycle_active),
+    )
+    sync_round_state_from_excel(df, stock_code)
+    reason_tag = f"[{clean_reason}] " if clean_reason else ("[더미] " if is_dummy else "")
+    print(f"{stock_code} 숏 {round_number}차 {reason_tag}진입 기록 및 상태(1단계) 등록 완료 - 진입가: {entry_price}, 수량: {quantity}")
+
+
+def _record_dummy_short_entry(
+    exchange,
+    symbol,
+    stock_code,
+    next_round,
+    short_invest_usdt,
+    invest_money,
+    open_price,
+    current_price,
+    shortage_reason,
+    available_usdt=None,
+    precomputed_price=None,
+    precomputed_amount=None,
+    dummy_kind="FUNDS",
+    dummy_reason_override=None,
+    surge_seq=0,
+    surge_max=0,
+    prev_close=None,
+    entry_reason_str=None,
+):
+    if precomputed_price is not None and float(precomputed_price) > 0:
+        dummy_price = float(precomputed_price)
+    else:
+        try:
+            dummy_price = float(get_current_futures_price(exchange, symbol))
+        except Exception:
+            dummy_price = float(current_price)
+
+    if precomputed_amount is not None and float(precomputed_amount) > 0:
+        dummy_qty = float(precomputed_amount)
+    else:
+        dummy_qty = _safe_dummy_amount(exchange, symbol, short_invest_usdt, dummy_price)
+
+    is_surge_dummy = (str(dummy_kind).upper() == "SURGE")
+    surge_max_norm = int(surge_max) if int(surge_max or 0) > 0 else 0
+    surge_label = format_short_surge_streak(surge_seq, surge_max_norm, compact=True)
+    if dummy_reason_override:
+        dummy_reason_str = str(dummy_reason_override)
+    else:
+        dummy_reason_str = f"급등더미({surge_label})" if is_surge_dummy else "잔고부족"
+
+    숏진입기록(
+        stock_code,
+        next_round,
+        dummy_price,
+        dummy_qty,
+        is_dummy=True,
+        dummy_reason=dummy_reason_str,
+        surge_cycle_active=is_surge_dummy,
+    )
+
+    cond_desc = entry_reason_str if entry_reason_str else f"현재가 ≥ 시가×{(1.0 + SHORT_BUY_RISE_PCT):.3f}"
+    prev_str = f" | 📅 전일종가: {float(prev_close):.2f}" if (prev_close is not None and float(prev_close) > 0) else ""
+    if is_surge_dummy:
+        msg = (
+            f"👻🛡️ [급등 방어 → 전략적 더미 숏 ({surge_label})] 오사떨팔 {stock_code} 숏 {next_round}차(더미)\n"
+            f"🔹 급등 사유: {shortage_reason}\n"
+            f"🔹 진입 조건: {cond_desc}\n"
+            f"📈 시가(LS): {open_price:.2f}{prev_str} | 💲 현재가(LS): {current_price:.2f} | 📉 가상 진입가(Bitget): {dummy_price:.4f}\n"
+            f"💵 기준 숏투자금(가상, {SHORT_INVEST_RATIO:.1f}배): {short_invest_usdt:.1f} USDT (롱 기본 {invest_money})\n"
+            f"📊 가상 수량: {dummy_qty}주\n"
+            f"👻 실제 Bitget 주문은 나가지 않았으며, 최대 숏 상한({SHORT_MAX_ACTIVE_ROUNDS}개)에도 포함되지 않습니다."
+        )
+        sheet_note = f"[더미 숏 진입|급등방어 {surge_label}] {shortage_reason}"
+    else:
+        bal_line = (
+            f"💰 가용 잔고: {available_usdt:.2f} USDT (필요: 숏 {short_invest_usdt:.1f} + 롱예비금 {invest_money * max(0.0, float(SHORT_RESERVE_LONG_UNITS)):.1f} USDT)\n"
+            if available_usdt is not None and available_usdt >= 0
+            else f"💵 필요 숏투자금: 약 {short_invest_usdt:.1f} USDT\n"
+        )
+        msg = (
+            f"👻 [잔고/예비금 보호 → 더미 숏 기록] 오사떨팔 {stock_code} 숏 {next_round}차(더미)\n"
+            f"🔹 사유: {shortage_reason}\n"
+            f"🔹 진입 조건: {cond_desc}\n"
+            f"{bal_line}"
+            f"📈 시가(LS): {open_price:.2f}{prev_str} | 💲 현재가(LS): {current_price:.2f} | 📉 가상 진입가(Bitget): {dummy_price:.4f}\n"
+            f"💵 기준 숏투자금(가상): {short_invest_usdt:.1f} USDT | 📊 가상 수량: {dummy_qty}주\n"
+            f"💡 남은 현금은 롱 바닥 실매수 총알로 우선 보존됩니다."
+        )
+        sheet_note = f"[더미 숏 진입] {shortage_reason}"
+
+    telegram_alert.SendMessage(msg)
+
+    sheet_logger.log_trade(
+        action="BUY",
+        symbol=symbol,
+        level=f"더미 숏 {next_round}차",
+        price=dummy_price,
+        amount=dummy_qty,
+        event="SHORT_OPEN_DUMMY",
+        side="SHORT",
+        is_dummy=True,
+        note=sheet_note,
+    )
+    _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+    return True
+
+
+def 숏청산체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None, is_daily_buy_turn=False):
+    """
+    조건부 오사떨팔(Short) 청산 감시:
+    - 5분 상시 감시: 장중 비상 하드손절(+15% 역행) & Stage 2 하락 추세추종(보존선 반등 / 1h 5MA 상향 돌파·비상)
+    - 일일 점검 턴(15:56 ET): 20MA×1.02 추세전환 일괄청산 / 20일 타임컷 / 14~19일 본전(-0.2%) / 0~13일 -3.5% 분할익절+2단계 승격
+    - 실숏 익절 수익은 물린/구제 롱 존재 시 offset_pool_usdt에 적립 후 즉시 execute_offset_rescue() 연동
+    """
+    if not ENABLE_SHORT_STRATEGY:
+        return False
+
+    df = 매매기록불러오기()
+    state = sync_round_state_from_excel(df, stock_code)
+    stock_all = df[df["종목"] == stock_code] if not df.empty else pd.DataFrame()
+    short_data = stock_all[stock_all["포지션"].apply(_norm_position_side) == "SHORT"] if not stock_all.empty else pd.DataFrame()
+    active_short = short_data[short_data["매도가"].isna()] if not short_data.empty else pd.DataFrame()
+    if active_short.empty:
+        return False
+
+    current_price = get_current_futures_price(exchange, symbol)
+    today = datetime.now(KST).date()
+    current_invest_money = 투자금시트_초기화_및_불러오기(stock_code, default_invest_money)
+
+    stock_state = state.get(stock_code, {})
+    long_rounds_dict = stock_state.get("rounds", {})
+    short_rounds_dict = stock_state.get("short_rounds", {})
+
+    _, prev_close_1h, ma5_1h = get_trend_ma_status(exchange, symbol)
+    is_short_ma_broken, is_short_ma_emergency, ma_up_cut, ma_emerg_up_cut, ma_emerg_ratio = evaluate_short_ma_break(
+        current_price, prev_close_1h, ma5_1h
+    )
+    ma_align = extract_daily_ma_alignment(ohlcv, current_price=current_price)
+    ma_fast = float(ma_align.get("ma_fast", 0.0) or 0.0)
+    regime_exit_line = (ma_fast * float(SHORT_REGIME_EXIT_MA_MULT)) if (ma_fast > 0.0 and float(SHORT_REGIME_EXIT_MA_MULT or 0.0) > 0.0) else 0.0
+    is_regime_exit = bool(is_daily_buy_turn and regime_exit_line > 0.0 and current_price >= regime_exit_line)
+
+    close_orders = []
+    partial_close_events = []
+
+    for index, row in active_short.iterrows():
+        try:
+            buy_date = (
+                row["날짜"].date()
+                if isinstance(row["날짜"], pd.Timestamp)
+                else datetime.strptime(str(row["날짜"])[:10], "%Y-%m-%d").date()
+            )
+        except Exception:
+            print(f"[숏 청산 날짜 오류] {row.get('날짜')}")
+            continue
+
+        entry_price = float(row["매수가"])
+        excel_quantity = float(row["수량"])
+        round_number = int(row["차수"])
+        held_days = (today - buy_date).days
+
+        r_key = str(round_number)
+        r_info = short_rounds_dict.get(r_key, {})
+        is_dummy = _to_bool_safe(row.get("더미여부", False)) or bool(r_info.get("is_dummy", False))
+        dummy_reason = _clean_dummy_reason(row.get("더미사유", "")) or _clean_dummy_reason(r_info.get("dummy_reason", ""))
+        is_surge_dummy = bool(is_dummy and _is_short_surge_dummy_reason(dummy_reason))
+        skip_stage2_for_surge = bool(SHORT_SURGE_DUMMY_SKIP_STAGE2 and is_surge_dummy)
+
+        current_stage = int(r_info.get("stage", 1))
+        target_price = entry_price * (1.0 - float(SHORT_SELL_PROFIT_PCT))
+        preservation_line = float(r_info.get("preservation_line", target_price))
+        initial_quantity = float(r_info.get("initial_quantity", excel_quantity) or excel_quantity)
+        part1_sold_qty = float(r_info.get("part1_sold_qty", 0.0) or 0.0)
+        quantity = float(r_info.get("quantity", max(0.0, initial_quantity - part1_sold_qty)) or max(0.0, initial_quantity - part1_sold_qty)) if part1_sold_qty > 0 else excel_quantity
+        if quantity <= 0:
+            continue
+
+        dummy_tag = "[더미] " if is_dummy else ""
+
+        # 1) 상시(5분 + 일일 공통) 최우선: 장중 비상 하드손절 (+15% 역행 시 즉시 100% 손절)
+        if float(SHORT_HARD_STOP_LOSS_PCT or 0.0) > 0.0 and entry_price > 0.0:
+            sl_price = entry_price * (1.0 + float(SHORT_HARD_STOP_LOSS_PCT))
+            if current_price >= sl_price:
+                reason_str = f"숏 비상 하드손절(+{float(SHORT_HARD_STOP_LOSS_PCT)*100:.1f}% 역행 터치: 현재가 {current_price:.2f} ≥ {sl_price:.2f})"
+                print(f"{stock_code} 숏 {round_number}차 {dummy_tag}{reason_str} -> 즉시 전량 손절!")
+                close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_STOP_LOSS", is_dummy))
+                continue
+
+        # 2) 일일 점검 턴: 하락 레짐 종료 (일봉 20MA × 1.02 상향 돌파 시 숏 일괄 청산)
+        if is_regime_exit:
+            reason_str = f"숏 레짐종료 청산(현재가 {current_price:.2f} ≥ {SHORT_BEAR_FAST_MA}MA×{SHORT_REGIME_EXIT_MA_MULT} = {regime_exit_line:.2f})"
+            print(f"{stock_code} 숏 {round_number}차 {dummy_tag}{reason_str} -> 일괄 청산!")
+            close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_REGIME_EXIT", is_dummy))
+            continue
+
+        # 3) 일일 점검 턴: 보유기한 타임컷 (20일 도달)
+        if is_daily_buy_turn and int(SHORT_MAX_HOLD_DAYS or 0) > 0 and held_days >= int(SHORT_MAX_HOLD_DAYS):
+            reason_str = f"숏 보유기간 상한 타임컷({int(SHORT_MAX_HOLD_DAYS)}일 경과, 보유 {held_days}일)"
+            print(f"{stock_code} 숏 {round_number}차 {dummy_tag}{reason_str} -> 전량 정리!")
+            close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_TIMECUT", is_dummy))
+            continue
+
+        # 4) 1단계 일일 점검 (0~13일 -3.5%, 14~19일 본전 -0.2%)
+        if current_stage == 1:
+            if is_daily_buy_turn:
+                target_pct, allow_stage2, _, phase_label = get_short_target_profile(held_days)
+                dynamic_target = entry_price * (1.0 - target_pct)
+                if current_price <= dynamic_target:
+                    if not allow_stage2:
+                        reason_str = f"숏 본전 탈출 구간 도달(보유 {held_days}일, -{target_pct*100:.1f}%)"
+                        close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_CLOSE", is_dummy))
+                        continue
+
+                    part1_ratio, part1_pct_str, rem_pct_str, part1_pct_val = get_stage1_partial_sell_config()
+                    if skip_stage2_for_surge or is_short_ma_broken or is_short_ma_emergency or part1_ratio >= 1.0:
+                        if skip_stage2_for_surge:
+                            reason_str = f"급등더미 숏 1차 목표 도달(-{target_pct*100:.1f}%, 2단계 생략 즉시 청산)"
+                        elif is_short_ma_broken:
+                            reason_str = f"숏 1차 목표 도달 + {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 상향 돌파 즉시 익절(완성봉 {prev_close_1h:.2f} > {ma_up_cut:.2f})"
+                        elif is_short_ma_emergency:
+                            reason_str = f"숏 1차 목표 도달 + {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 실시간 급등 비상선(+{ma_emerg_ratio*100:.2f}%) 상회 익절({current_price:.2f} > {ma_emerg_up_cut:.2f})"
+                        else:
+                            reason_str = f"숏 1차 목표 도달 ({part1_pct_str} 전량 익절 설정)"
+                        close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_CLOSE", is_dummy))
+                        continue
+
+                    part1_qty, rem_qty, can_split = (
+                        split_stage1_sell_quantity(exchange, symbol, quantity, current_price, ratio=part1_ratio)
+                        if part1_ratio > 0.0
+                        else (0.0, float(quantity), False)
+                    )
+                    if can_split:
+                        if is_dummy:
+                            real_part1_price = float(current_price)
+                            real_part1_qty = float(part1_qty)
+                        else:
+                            p_order, p_order_price = place_close_short(exchange, symbol, part1_qty)
+                            fallback_part1 = float(p_order_price) if p_order_price is not None else float(current_price)
+                            p_order_id = p_order.get("id") if isinstance(p_order, dict) else None
+                            if p_order_id:
+                                p_filled_ok, _ = wait_order_filled(exchange, p_order_id, symbol)
+                                if not p_filled_ok and USE_LIMIT_ORDER:
+                                    cancel_order_safe(exchange, p_order_id, symbol)
+                                    telegram_alert.SendMessage(f"⚠️ 오사떨팔(Bitget) {stock_code} 숏 {round_number}차 1단계 분할청산 지정가 미체결 → 취소")
+                                    continue
+                            real_part1_price, real_part1_qty, _ = 체결가_조회(exchange, symbol, p_order, fallback_part1, part1_qty)
+
+                        rem_qty = safe_amount_to_precision(exchange, symbol, max(0.0, float(quantity) - float(real_part1_qty)))
+                        now_kst_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+                        part1_net_cover = float(real_part1_price) * (1.0 + SELL_FEE_RATE)
+                        part1_profit_pct = ((entry_price - part1_net_cover) / entry_price) * 100.0 if entry_price > 0 else 0.0
+                        part1_pnl = (entry_price - part1_net_cover) * float(real_part1_qty)
+                        part1_fee = float(real_part1_price) * float(real_part1_qty) * SELL_FEE_RATE
+
+                        part1_saved_ratio = 0.0
+                        part1_pool_note = "\n👻 실제 주문 없음 (더미 숏 가상 분할익절)" if is_dummy else ""
+                        if (not is_dummy) and ENABLE_OFFSET_RESCUE and part1_pnl > 0 and _has_long_rescue_or_underwater(long_rounds_dict, current_price):
+                            save_ratio = max(0.0, min(1.0, float(SHORT_PROFIT_TO_OFFSET_RATIO)))
+                            saved_amt = part1_pnl * save_ratio
+                            if saved_amt > 0:
+                                part1_saved_ratio = save_ratio
+                                new_pool = add_offset_pool(stock_code, saved_amt)
+                                add_short_contributed_pool(stock_code, saved_amt)
+                                part1_pool_note = f"\n🏦 [숏→롱 구제 적립금] +${saved_amt:.2f} USDT (누적 ${new_pool:.2f} USDT)"
+
+                        was_active_surge = _is_active_short_surge_dummy_round(r_info)
+                        updated_info = update_short_round_stage(
+                            stock_code,
+                            round_number,
+                            stage=2,
+                            preservation_line=target_price,
+                            target_price=target_price,
+                            buy_price=entry_price,
+                            quantity=rem_qty,
+                            initial_quantity=initial_quantity,
+                            part1_sold_qty=real_part1_qty,
+                            part1_sold_price=real_part1_price,
+                            part1_sold_pct=part1_pct_val,
+                            part1_sold_at=now_kst_str,
+                            part1_pool_saved_ratio=part1_saved_ratio,
+                            is_dummy=is_dummy,
+                            surge_cycle_active=(False if was_active_surge else None),
+                        )
+                        short_rounds_dict[r_key] = updated_info
+                        partial_close_events.append((round_number, real_part1_qty, real_part1_price, rem_qty))
+                        if was_active_surge:
+                            decrement_short_surge_dummy_streak(stock_code, 1, reason=f"숏 {round_number}차 급등더미 1차 분할청산")
+
+                        msg = (
+                            f"{'👻🎯 [더미 숏] ' if is_dummy else '🎯 '}오사떨팔 {stock_code} 숏 {round_number}차 {part1_pct_str} 분할익절 & 2단계 승격\n"
+                            f"🔹 1차 {'가상 ' if is_dummy else ''}청산: {real_part1_qty}주 @ {real_part1_price:.4f} (수익률 {part1_profit_pct:+.2f}%)\n"
+                            f"🔹 잔여({rem_pct_str}): {rem_qty}주 → 2단계 하락 추세추종 (보존선 {target_price:.2f} × {SHORT_PRESERVATION_LINE_MULTIPLIER})"
+                            f"{part1_pool_note}"
+                        )
+                        telegram_alert.SendMessage(msg)
+
+                        sheet_logger.log_trade(
+                            action="SELL",
+                            symbol=symbol,
+                            level=f"더미 숏 {round_number}차(1/2)" if is_dummy else f"숏 {round_number}차(1/2)",
+                            price=real_part1_price,
+                            amount=real_part1_qty,
+                            fee=0.0 if is_dummy else part1_fee,
+                            pnl=0.0 if is_dummy else part1_pnl,
+                            pnl_pct=part1_profit_pct,
+                            event="SHORT_CLOSE_DUMMY" if is_dummy else "SHORT_CLOSE",
+                            side="SHORT",
+                            is_dummy=is_dummy,
+                            close_all=False,
+                            note=f"숏 1단계 목표 도달 {part1_pct_str} 분할익절 (잔여 {rem_qty}주 2단계, 보존선 {target_price:.2f})",
+                        )
+                    else:
+                        was_active_surge = _is_active_short_surge_dummy_round(r_info)
+                        updated_info = update_short_round_stage(
+                            stock_code,
+                            round_number,
+                            stage=2,
+                            preservation_line=target_price,
+                            target_price=target_price,
+                            buy_price=entry_price,
+                            quantity=quantity,
+                            initial_quantity=initial_quantity,
+                            is_dummy=is_dummy,
+                            surge_cycle_active=(False if was_active_surge else None),
+                        )
+                        short_rounds_dict[r_key] = updated_info
+                        if was_active_surge:
+                            decrement_short_surge_dummy_streak(stock_code, 1, reason=f"숏 {round_number}차 급등더미 2단계 승격")
+                        telegram_alert.SendMessage(
+                            f"{'👻🎯 [더미 숏] ' if is_dummy else '🎯 '}오사떨팔 {stock_code} 숏 {round_number}차 1차 목표 도달 → 전량 2단계 추세추종 승격 (보존선 {target_price:.2f})"
+                        )
+                else:
+                    print(f"{stock_code} 숏 {round_number}차 {dummy_tag}1단계 대기({phase_label}, 보유 {held_days}일): 현재가 {current_price:.2f} > 목표가 {dynamic_target:.2f}")
+
+        # 5) 2단계: 하락 추세추종 (상시 5분 감시)
+        elif current_stage == 2:
+            if skip_stage2_for_surge:
+                close_orders.append((index, quantity, current_price * 1.02, "급등더미 숏 2단계 생략 즉시 청산", entry_price, buy_date, round_number, "SHORT_CLOSE", is_dummy))
+                continue
+
+            pres_trigger = preservation_line * float(SHORT_PRESERVATION_LINE_MULTIPLIER)
+            if current_price >= pres_trigger:
+                reason_str = f"숏 최소이익 보존선 방어(현재가 {current_price:.2f} ≥ {preservation_line:.2f} × {SHORT_PRESERVATION_LINE_MULTIPLIER})"
+                close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_CLOSE", is_dummy))
+            elif is_short_ma_broken:
+                reason_str = f"숏 하락추세 꺾임 익절({TREND_TIMEFRAME} 완성봉 {prev_close_1h:.2f} > {TREND_MA_PERIOD}MA 버퍼기준 {ma_up_cut:.2f})"
+                close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_CLOSE", is_dummy))
+            elif is_short_ma_emergency:
+                reason_str = f"숏 실시간 급등 비상청산(현재가 {current_price:.2f} > {TREND_TIMEFRAME} {TREND_MA_PERIOD}MA 비상기준 {ma_emerg_up_cut:.2f}, +{ma_emerg_ratio*100:.2f}%)"
+                close_orders.append((index, quantity, current_price * 1.02, reason_str, entry_price, buy_date, round_number, "SHORT_CLOSE", is_dummy))
+            else:
+                print(f"{stock_code} 숏 {round_number}차 {dummy_tag}2단계 하락추세 홀딩 중 (현재가 {current_price:.2f} < 보존선 {pres_trigger:.2f})")
+
+    any_short_closed = False
+    added_to_offset_pool = False
+
+    for index, quantity, close_limit_fallback, close_reason, entry_price, buy_date, round_number, close_event, is_dummy in close_orders:
+        r_key = str(round_number)
+        r_info_before = short_rounds_dict.get(r_key, {})
+        should_dec_surge = _is_active_short_surge_dummy_round(r_info_before)
+        part1_qty_done = float(r_info_before.get("part1_sold_qty", 0.0) or 0.0)
+        part1_price_done = r_info_before.get("part1_sold_price", None)
+
+        if is_dummy:
+            real_close_price = float(current_price)
+            real_close_qty = float(quantity)
+        else:
+            order, order_price = place_close_short(exchange, symbol, quantity)
+            print(f"[숏 청산주문 ({round_number}차)]", order)
+            fallback_close = float(order_price) if order_price is not None else float(current_price)
+            order_id = order.get("id") if isinstance(order, dict) else None
+            if order_id:
+                filled_ok, _ = wait_order_filled(exchange, order_id, symbol)
+                if not filled_ok and USE_LIMIT_ORDER:
+                    cancel_order_safe(exchange, order_id, symbol)
+                    telegram_alert.SendMessage(f"⚠️ 오사떨팔(Bitget) {stock_code} 숏 {round_number}차 청산 지정가 미체결 → 취소")
+                    continue
+            real_close_price, real_close_qty, _ = 체결가_조회(exchange, symbol, order, fallback_close, quantity)
+
+        entry_f = float(entry_price)
+        has_part1 = (part1_qty_done > 0 and part1_price_done is not None and float(part1_price_done) > 0)
+        p1_proceeds = (float(part1_price_done) * float(part1_qty_done)) if has_part1 else 0.0
+        this_proceeds = float(real_close_price) * float(real_close_qty)
+        total_closed_qty = (float(part1_qty_done) if has_part1 else 0.0) + float(real_close_qty)
+        avg_close_price = ((p1_proceeds + this_proceeds) / total_closed_qty) if total_closed_qty > 0 else float(real_close_price)
+
+        net_cover = float(avg_close_price) * (1.0 + SELL_FEE_RATE)
+        profit_pct = ((entry_f - net_cover) / entry_f) * 100.0 if entry_f > 0 else 0.0
+
+        df.at[index, "매도가"] = avg_close_price
+        df.at[index, "매도일"] = datetime.now(KST).strftime("%Y-%m-%d")
+        df.at[index, "매도수량"] = total_closed_qty
+        df.at[index, "수수료율(매도)"] = 0.06
+        df.at[index, "순매도가(수수료반영)"] = net_cover
+        df.at[index, "수익률(%)"] = profit_pct
+
+        this_net_cover = float(real_close_price) * (1.0 + SELL_FEE_RATE)
+        this_fill_pnl = (entry_f - this_net_cover) * float(real_close_qty) if entry_f > 0 else 0.0
+        fee_usdt = float(real_close_price) * float(real_close_qty) * SELL_FEE_RATE
+        this_pct = ((entry_f - this_net_cover) / entry_f) * 100.0 if entry_f > 0 else 0.0
+
+        pool_msg_suffix = ""
+        if is_dummy:
+            df.at[index, "조정률(수익률/7)(%)"] = 0.0
+            df.at[index, "다음투자금"] = current_invest_money
+            df.at[index, "더미여부"] = True
+            pool_msg_suffix = (
+                f"\n👻 가상 손익(참고): {this_fill_pnl:+.4f} USDT"
+                "\n👻 실제 주문 없음 (더미 숏 가상청산 / 실제 자금·구제적립금 미반영)"
+            )
+        else:
+            this_saved_usdt = 0.0
+            this_covered_usdt = 0.0
+            if ENABLE_OFFSET_RESCUE:
+                if this_fill_pnl > 0 and _has_long_rescue_or_underwater(long_rounds_dict, current_price):
+                    save_ratio = max(0.0, min(1.0, float(SHORT_PROFIT_TO_OFFSET_RATIO)))
+                    this_saved_usdt = this_fill_pnl * save_ratio
+                    if this_saved_usdt > 0:
+                        new_pool = add_offset_pool(stock_code, this_saved_usdt)
+                        add_short_contributed_pool(stock_code, this_saved_usdt)
+                        added_to_offset_pool = True
+                        pool_msg_suffix = f"\n🏦 [숏→롱 구제 적립금] +${this_saved_usdt:.2f} USDT 적립 (누적 ${new_pool:.2f} USDT)"
+                elif this_fill_pnl < 0 and SHORT_LOSS_COVER_FROM_OFFSET_POOL:
+                    this_covered_usdt, remain_pool = consume_offset_pool(stock_code, abs(this_fill_pnl))
+                    if this_covered_usdt > 0:
+                        pool_msg_suffix = f"\n🏦 [구제 적립금 손실 상계] ${this_covered_usdt:.2f} USDT 차감 (잔여 ${remain_pool:.2f} USDT)"
+
+            if SHORT_AFFECT_NEXT_INVEST:
+                part1_pnl_done = ((entry_f - float(part1_price_done) * (1.0 + SELL_FEE_RATE)) * float(part1_qty_done)) if has_part1 else 0.0
+                part1_saved_ratio = float(r_info_before.get("part1_pool_saved_ratio", 0.0) or 0.0)
+                unoff_pnl = (part1_pnl_done * (1.0 - part1_saved_ratio)) + (this_fill_pnl - this_saved_usdt + this_covered_usdt)
+                cost_basis = entry_f * total_closed_qty if total_closed_qty > 0 else 0.0
+                eff_pct = (unoff_pnl / cost_basis) * 100.0 if cost_basis > 0 else 0.0
+                adj_pct = eff_pct / ADJ_DIVISOR
+                next_invest_money = int(round(current_invest_money * (1.0 + (adj_pct / 100.0))))
+                투자금시트_업데이트(stock_code, next_invest_money, eff_pct, adj_pct)
+                current_invest_money = next_invest_money
+            else:
+                adj_pct = 0.0
+                next_invest_money = current_invest_money
+
+            df.at[index, "조정률(수익률/7)(%)"] = adj_pct
+            df.at[index, "다음투자금"] = next_invest_money
+
+        remove_short_round_from_state(stock_code, round_number)
+        any_short_closed = True
+        if should_dec_surge:
+            decrement_short_surge_dummy_streak(stock_code, 1, reason=f"숏 {round_number}차 급등더미 청산")
+
+        icon = "🚨" if close_event == "SHORT_STOP_LOSS" else ("🔄" if close_event == "SHORT_REGIME_EXIT" else ("⏱️" if close_event == "SHORT_TIMECUT" else "📌"))
+        msg = (
+            f"{'👻' if is_dummy else ''}{icon} 오사떨팔(Short) {stock_code} 숏 {round_number}차{'(더미)' if is_dummy else ''} {'가상 ' if is_dummy else ''}청산\n"
+            f"🔹 사유: {close_reason}\n"
+            f"📈 진입가: {entry_f:.4f} → 📉 청산가: {avg_close_price:.4f}\n"
+            f"📊 청산 수량: {total_closed_qty}주 | ✅ 수익률: {profit_pct:+.2f}%\n"
+            f"💰 롱 기본투자금 유지: {next_invest_money} USDT"
+            f"{pool_msg_suffix}"
+        )
+        telegram_alert.SendMessage(msg)
+
+        sheet_logger.log_trade(
+            action="SELL",
+            symbol=symbol,
+            level=f"더미 숏 {round_number}차(2/2)" if (is_dummy and has_part1) else (f"더미 숏 {round_number}차" if is_dummy else (f"숏 {round_number}차(2/2)" if has_part1 else f"숏 {round_number}차")),
+            price=real_close_price,
+            amount=real_close_qty,
+            fee=0.0 if is_dummy else fee_usdt,
+            pnl=0.0 if is_dummy else this_fill_pnl,
+            pnl_pct=this_pct if has_part1 else profit_pct,
+            event="SHORT_CLOSE_DUMMY" if is_dummy else close_event,
+            side="SHORT",
+            is_dummy=is_dummy,
+            close_all=True,
+            note=f"[숏 청산] {close_reason} (수익률 {profit_pct:+.2f}%)",
+        )
+
+    if any_short_closed or partial_close_events:
+        state = sync_round_state_from_excel(df, stock_code)
+        if added_to_offset_pool and ENABLE_OFFSET_RESCUE:
+            try:
+                offset_events = execute_offset_rescue(exchange, symbol, stock_code, df, current_price, current_invest_money)
+                if offset_events:
+                    state = sync_round_state_from_excel(df, stock_code)
+            except Exception as e:
+                print(f"[숏 수익→롱 구제 상계 오류(격리)] {e}")
+
+        stock_short_after = df[(df["종목"] == stock_code) & (df["포지션"].apply(_norm_position_side) == "SHORT")]
+        active_short_after = len(stock_short_after[pd.isna(stock_short_after["매도가"])]) if not stock_short_after.empty else 0
+        if active_short_after == 0 and get_short_surge_dummy_streak(stock_code) > 0:
+            reset_short_surge_dummy_cycle(stock_code, reason="보유 숏 차수 0개 완전 청산으로 카운터 정리")
+
+        매매기록저장(df)
+        _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+        return True
+
+    return False
+
+
+def 숏진입체크(exchange, symbol, stock_code, default_invest_money, ohlcv=None):
+    """
+    조건부 오사떨팔(Short) 일일 진입 점검:
+    - 가동 범위(7~13차) + 물림/구제 히스테리시스 스위치 ON & 롱 브레이크 <= 13차
+    - 역배열 필터(현재가 < 20MA < 50MA)
+    - 최대 숏 상한(4회, 급등더미 제외)
+    - 오사 조건(전일비 > 0% & 시가 +3.0% OR 전일비 +4.5%)
+    - 자금 관리(0.5배 투자금 + 롱 2차수 예비금 보호 가드)
+    """
+    if not ENABLE_SHORT_STRATEGY:
+        return False
+
+    df = 매매기록불러오기()
+    state = sync_round_state_from_excel(df, stock_code)
+    stock_all = df[df["종목"] == stock_code] if not df.empty else pd.DataFrame()
+    long_data = stock_all[stock_all["포지션"].apply(_norm_position_side) == "LONG"] if not stock_all.empty else pd.DataFrame()
+    short_data = stock_all[stock_all["포지션"].apply(_norm_position_side) == "SHORT"] if not stock_all.empty else pd.DataFrame()
+
+    # KST 당일 SHORT 중복 진입 차단
+    today_str = datetime.now(KST).strftime("%Y-%m-%d")
+    if not short_data.empty and "날짜" in short_data.columns:
+        entered_today = short_data[short_data["날짜"].astype(str).str.startswith(today_str)]
+        if not entered_today.empty:
+            print(f"⏸️ [당일 숏 진입 완료] {stock_code}는 오늘({today_str}) 이미 숏 진입 이력이 있어 건너뜁니다.")
+            return False
+
+    active_long_rows = long_data[long_data["매도가"].isna()] if not long_data.empty else pd.DataFrame()
+    long_breakdown = count_active_round_breakdown(active_long_rows)
+    long_brake_cnt = long_breakdown["brake_cnt"]
+    long_rounds_dict = state.get(stock_code, {}).get("rounds", {})
+
+    current_price = LsiUS.GetCurrentPrice(stock_code)
+    if ohlcv is None:
+        ohlcv = LsCommon.GetOhlcv("US", stock_code)
+
+    underwater_cnt, has_rescue_waiting = _count_long_underwater_and_rescue(long_rounds_dict, current_price)
+    can_enter_window, switch_active, is_over_max_cap, switch_reason = evaluate_and_update_short_switch(
+        stock_code, long_brake_cnt, underwater_cnt, has_rescue_waiting
+    )
+
+    if not can_enter_window:
+        print(f"⏸️ [오사떨팔(Short) 대기] {switch_reason}")
+        if is_over_max_cap:
+            telegram_alert.SendMessage(
+                f"⏸️ [오사떨팔 상한 구간 보류] {stock_code}\n"
+                f"🔹 사유: {switch_reason}"
+            )
+        _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+        return False
+
+    next_short_round = 가능다음숏차수(stock_all) if not stock_all.empty else 1
+    if next_short_round is None:
+        active_short_rows = short_data[short_data["매도가"].isna()] if not short_data.empty else pd.DataFrame()
+        sb = count_active_short_round_breakdown(active_short_rows)
+        msg = (
+            f"⏸️ [최대 숏 보유 상한] {stock_code} 숏 진입 보류\n"
+            f"🔹 브레이크 기준 숏 보유 {sb['brake_cnt']}/{SHORT_MAX_ACTIVE_ROUNDS}개 "
+            f"(전체 {sb['total_cnt']}개: 실숏 {sb['real_cnt']} / 잔고더미 {sb['funds_dummy_cnt']} / 급등더미 {sb['surge_dummy_cnt']}[상한 제외])"
+        )
+        telegram_alert.SendMessage(msg)
+        print(f"⏸️ [숏 진입 보류 - 최대 차수 상한] 브레이크 {sb['brake_cnt']}/{SHORT_MAX_ACTIVE_ROUNDS}개")
+        _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+        return False
+
+    ma_align = extract_daily_ma_alignment(ohlcv, current_price=current_price)
+    if SHORT_REQUIRE_BEAR_MA_ALIGNMENT and not ma_align["is_bear_aligned"]:
+        print(
+            f"⏸️ [오사떨팔 역배열 미충족] 현재가={current_price:.2f}, "
+            f"{SHORT_BEAR_FAST_MA}MA={ma_align['ma_fast']:.2f}, {SHORT_BEAR_SLOW_MA}MA={ma_align['ma_slow']:.2f} → 숏 진입 생략"
+        )
+        _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+        return False
+
+    open_price = float(ohlcv["open"].iloc[-1])
+    prev_close = extract_prev_close_safe(ohlcv)
+    short_eval = evaluate_short_entry_condition(
+        open_price=open_price,
+        current_price=current_price,
+        prev_close=prev_close,
+    )
+    if not short_eval["is_met"]:
+        print(f"⏸️ [오사떨팔 조건 미충족] {short_eval['reason_summary']}")
+        _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+        return False
+
+    invest_money = 투자금시트_초기화_및_불러오기(stock_code, default_invest_money)
+    short_invest_usdt = max(5.0, round(float(invest_money) * float(SHORT_INVEST_RATIO), 2))
+
+    # 전략적 급등 더미 토글 (기본 False = 적극적 구제 부스터형; True일 때만 급등 방어)
+    cur_surge_streak = get_short_surge_dummy_streak(stock_code)
+    max_surge_streak = get_short_surge_dummy_max_streak()
+    under_surge_limit = (max_surge_streak == 0) or (cur_surge_streak < max_surge_streak)
+    is_surge, surge_reason_str, _, _ = evaluate_short_surge_trigger(open_price, current_price, prev_close)
+
+    if ENABLE_SHORT_SURGE_DUMMY and is_surge and under_surge_limit:
+        new_streak = cur_surge_streak + 1
+        new_lbl = format_short_surge_streak(new_streak, max_surge_streak, compact=True)
+        set_short_surge_dummy_streak(stock_code, new_streak, reason=f"급등더미 {new_lbl} 기록")
+        return _record_dummy_short_entry(
+            exchange=exchange,
+            symbol=symbol,
+            stock_code=stock_code,
+            next_round=next_short_round,
+            short_invest_usdt=short_invest_usdt,
+            invest_money=invest_money,
+            open_price=open_price,
+            current_price=current_price,
+            shortage_reason=surge_reason_str,
+            dummy_kind="SURGE",
+            surge_seq=new_streak,
+            surge_max=max_surge_streak,
+            prev_close=prev_close,
+            entry_reason_str=short_eval["reason_summary"],
+        )
+
+    # 롱 바닥 총알 보호용 예비금 가드 검사
+    available_usdt = get_available_usdt(exchange)
+    reserve_usdt = float(invest_money) * max(0.0, float(SHORT_RESERVE_LONG_UNITS or 0.0))
+    required_free_usdt = short_invest_usdt + reserve_usdt
+    if 0 <= available_usdt < required_free_usdt:
+        is_reserve_protected = (available_usdt >= short_invest_usdt)
+        shortage_kind = "잔고부족(롱예비금보호)" if is_reserve_protected else "잔고부족"
+        shortage_msg = (
+            f"롱 2차수 예비금 보호 (가용 {available_usdt:.2f} < 필요 {required_free_usdt:.1f} USDT = 숏 {short_invest_usdt:.1f} + 예비 {reserve_usdt:.1f})"
+            if is_reserve_protected
+            else f"비트겟 선물 가용 USDT 부족 ({available_usdt:.2f} < {short_invest_usdt:.1f} USDT)"
+        )
+        print(f"[더미 숏 전환 - {shortage_kind}] {shortage_msg}")
+        reset_short_surge_dummy_cycle(stock_code, reason=f"{shortage_kind} 더미 숏 대체로 급등더미 사이클 초기화")
+        return _record_dummy_short_entry(
+            exchange=exchange,
+            symbol=symbol,
+            stock_code=stock_code,
+            next_round=next_short_round,
+            short_invest_usdt=short_invest_usdt,
+            invest_money=invest_money,
+            open_price=open_price,
+            current_price=current_price,
+            shortage_reason=shortage_msg,
+            available_usdt=available_usdt,
+            dummy_kind="FUNDS",
+            dummy_reason_override=shortage_kind,
+            prev_close=prev_close,
+            entry_reason_str=short_eval["reason_summary"],
+        )
+
+    futures_price = get_current_futures_price(exchange, symbol)
+    amount = usdt_to_amount(exchange, symbol, short_invest_usdt, futures_price)
+
+    try:
+        order, order_price = place_open_short(exchange, symbol, amount)
+    except ccxt.InsufficientFunds as e:
+        reset_short_surge_dummy_cycle(stock_code, reason="거래소 증거금 부족 더미 숏 대체")
+        return _record_dummy_short_entry(
+            exchange=exchange, symbol=symbol, stock_code=stock_code, next_round=next_short_round,
+            short_invest_usdt=short_invest_usdt, invest_money=invest_money, open_price=open_price,
+            current_price=current_price, shortage_reason=f"거래소 증거금 부족 ({e})",
+            available_usdt=available_usdt, precomputed_price=futures_price, precomputed_amount=amount,
+            dummy_kind="FUNDS", dummy_reason_override="잔고부족", prev_close=prev_close,
+            entry_reason_str=short_eval["reason_summary"],
+        )
+    except ccxt.ExchangeError as e:
+        err_str = str(e).lower()
+        if any(k in err_str for k in ["margin", "balance", "fund", "insufficient", "40754", "40762"]):
+            reset_short_surge_dummy_cycle(stock_code, reason="거래소 증거금 오류 더미 숏 대체")
+            return _record_dummy_short_entry(
+                exchange=exchange, symbol=symbol, stock_code=stock_code, next_round=next_short_round,
+                short_invest_usdt=short_invest_usdt, invest_money=invest_money, open_price=open_price,
+                current_price=current_price, shortage_reason=f"거래소 증거금 오류 ({e})",
+                available_usdt=available_usdt, precomputed_price=futures_price, precomputed_amount=amount,
+                dummy_kind="FUNDS", dummy_reason_override="잔고부족", prev_close=prev_close,
+                entry_reason_str=short_eval["reason_summary"],
+            )
+        raise
+
+    print("[숏 진입주문]", order)
+    fallback_entry = float(order_price) if order_price is not None else float(futures_price)
+    order_id = order.get("id") if isinstance(order, dict) else None
+    if order_id:
+        filled_ok, _ = wait_order_filled(exchange, order_id, symbol)
+        if not filled_ok and USE_LIMIT_ORDER:
+            cancel_order_safe(exchange, order_id, symbol)
+            telegram_alert.SendMessage(f"⚠️ 오사떨팔(Bitget) {stock_code} 숏 {next_short_round}차 진입 지정가 미체결 → 취소")
+            return False
+
+    real_entry_price, real_entry_qty, _ = 체결가_조회(exchange, symbol, order, fallback_entry, amount)
+    reset_short_surge_dummy_cycle(stock_code, reason="실숏 정상 체결 완료로 급등더미 사이클 초기화")
+    숏진입기록(stock_code, next_short_round, real_entry_price, real_entry_qty, is_dummy=False, dummy_reason="")
+
+    short_tp_price = float(real_entry_price) * (1.0 - float(SHORT_SELL_PROFIT_PCT))
+    short_sl_price = (float(real_entry_price) * (1.0 + float(SHORT_HARD_STOP_LOSS_PCT))) if float(SHORT_HARD_STOP_LOSS_PCT or 0.0) > 0.0 else 0.0
+    prev_str = f" | 📅 전일종가: {float(prev_close):.2f}" if (prev_close is not None and float(prev_close) > 0) else ""
+    sl_disp = f" | 🛡️ 하드손절(+{SHORT_HARD_STOP_LOSS_PCT*100:.0f}%): {short_sl_price:.2f}" if short_sl_price > 0 else ""
+
+    msg = (
+        f"🔴 오사떨팔(Short) {stock_code} 숏 {next_short_round}차 진입 실행\n"
+        f"🔹 스위치: {switch_reason}\n"
+        f"🔹 진입 사유: {short_eval['reason_summary']}\n"
+        f"📈 시가(LS): {open_price:.2f}{prev_str} | 💲 현재가(LS): {current_price:.2f} | 📉 숏진입가(Bitget): {real_entry_price:.4f}\n"
+        f"🎯 1차 익절(-{SHORT_SELL_PROFIT_PCT*100:.1f}%): {short_tp_price:.2f}{sl_disp}\n"
+        f"💵 숏 투자금({SHORT_INVEST_RATIO:.1f}배): {short_invest_usdt:.1f} USDT (롱 기본 {invest_money}) | 📊 수량: {real_entry_qty}주"
+    )
+    telegram_alert.SendMessage(msg)
+
+    sheet_logger.log_trade(
+        action="BUY",
+        symbol=symbol,
+        level=f"숏 {next_short_round}차",
+        price=real_entry_price,
+        amount=real_entry_qty,
+        event="SHORT_OPEN",
+        side="SHORT",
+        note=f"오사떨팔 숏 진입 ({short_eval['reason_summary']})",
+    )
+    _sync_bot_state_to_sheet(exchange, symbol, stock_code)
+    return True
+
+
+# =========================
 # ✅ 매수/매도 프로세스
 # =========================
 def 매수매도프로세스(exchange, symbol, stock_code, default_invest_money):
@@ -3726,32 +5361,37 @@ def 매수매도프로세스(exchange, symbol, stock_code, default_invest_money)
     force_buy = os.environ.get("FORCE_BUY_CHECK", "0") == "1"
     is_daily_buy_turn = (is_weekday and is_buy_minute) or force_buy
 
-    # 2. 일일 점검 턴이 아닌 일반 5분 크론탭 턴에서는 2단계(stage == 2) 진입 차수가 있을 때만 매도 감시 수행
+    # 2. 일일 점검 턴이 아닌 일반 5분 크론탭 턴에서는 롱/숏 2단계 또는 실숏 하드손절 감시 대상이 있을 때만 수행
     if not is_daily_buy_turn:
-        if not has_active_stage2_rounds(stock_code):
+        if not has_active_intraday_watch_targets(stock_code):
             print(
-                f"[매도/매수 스킵] 현재 2단계 진입 차수가 없으며 일일 점검 시간({schedule_desc}, 현재 {now_et.strftime('%H:%M')} {et_tz_name} / {now_utc.strftime('%H:%M')} UTC)이 아니므로 다음 날 점검 시점까지 대기합니다."
+                f"[매도/매수 스킵] 현재 상시 감시 대상(2단계/숏 하드손절)이 없으며 일일 점검 시간({schedule_desc}, 현재 {now_et.strftime('%H:%M')} {et_tz_name} / {now_utc.strftime('%H:%M')} UTC)이 아니므로 다음 날 점검 시점까지 대기합니다."
             )
             return
 
     # ✅ OHLCV 데이터는 LS
     ohlcv = LsCommon.GetOhlcv("US", stock_code)
 
-    # 3. [매도 감시] :
-    #    - 일일 매수 점검 턴(하루 1번): 매수 확인 전 1단계 -> 2단계 진입(승격) 여부 및 타임컷/2단계 매도 조건 확인
-    #    - 일반 5분 턴(2단계 진입 차수 보유 시): 2단계 차수의 매도 조건(추세 꺾임 / 보존선 방어)만 5분 간격 상시 감시
+    # 3. [매도/청산 감시] :
+    #    - 롱 매도체크() -> (ENABLE_SHORT_STRATEGY 시) 숏청산체크()
     매도_발생 = 매도체크(exchange, symbol, stock_code, default_invest_money, ohlcv, is_daily_buy_turn=is_daily_buy_turn)
-    if 매도_발생:
-        print("매도 완료. 계좌 정리 대기를 위해 10초 대기 중...")
+    숏청산_발생 = False
+    if ENABLE_SHORT_STRATEGY:
+        숏청산_발생 = 숏청산체크(exchange, symbol, stock_code, default_invest_money, ohlcv, is_daily_buy_turn=is_daily_buy_turn)
+
+    if 매도_발생 or 숏청산_발생:
+        print("매도/청산 완료. 계좌 정리 대기를 위해 10초 대기 중...")
         time.sleep(10)
     elif is_daily_buy_turn:
         # 매도 메시지와 매수 메시지 순차 전송 시 텔레그램 수신 순서 보장을 위해 2초 대기
         time.sleep(2)
 
-    # 4. [일일 매수 체크] : 미국 장 마감 4분 전(평일 15:56 ET) 턴에만 실행!
+    # 4. [일일 매수/숏 진입 체크] : 미국 장 마감 4분 전(평일 15:56 ET) 턴에만 실행!
     if is_daily_buy_turn:
         print(f"[일일 매수 실행] {schedule_desc} (현재: {now_et.strftime('%H:%M:%S')} {et_tz_name} / {now_utc.strftime('%H:%M:%S')} UTC) 매수 조건을 점검합니다.")
         매수체크(exchange, symbol, stock_code, default_invest_money, ohlcv)
+        if ENABLE_SHORT_STRATEGY:
+            숏진입체크(exchange, symbol, stock_code, default_invest_money, ohlcv)
     else:
         print(f"[매수 스킵] 현재 시각({now_et.strftime('%H:%M')} {et_tz_name} / {now_utc.strftime('%H:%M')} UTC)은 매수 시간({schedule_desc})이 아니므로 매수를 건너뜁니다.")
 

@@ -1,6 +1,6 @@
 # 비트겟 떨사오팔 봇 (Bitget SOXL Futures Trading Bot)
 
-미국 증시 레버리지 ETF(SOXL)의 주가 시세 및 기술 지표(LS증권 API)를 모니터링하여, 기준치 이상 하락 시 비트겟(Bitget) USDT 무기한선물 롱 포지션으로 분할 매수하고 목표 수익률 도달 시 익절하는 자동매매 봇입니다.
+미국 증시 레버리지 ETF(SOXL)의 주가 시세 및 기술 지표(LS증권 API)를 모니터링하여, 기준치 이상 하락 시 비트겟(Bitget) USDT 무기한선물 롱 포지션으로 분할 매수(떨사) 및 익절(오팔)하고, 장기 하락장/물림 구간(롱 `7~13차`)에서는 조건부 숏 포지션(오사떨팔)을 병행해 D 전략 구제 적립금을 부스팅하는 자동매매 봇입니다.
 
 ---
 
@@ -26,7 +26,13 @@
   - **2단계 시나리오 ② (보존선 방어 - 최소 이익 안전망)**: 보존선 밑으로 반락 시(`현재가 <= 보존선 × PRESERVATION_LINE_MULTIPLIER`) 잔여 물량을 즉시 방어 청산합니다.
   - **가중평균 원장 기록 및 복리 1회 정산**: 분할익절·부분구제상계·최종매도 체결을 합산한 **가중평균 매도가**와 **총 매도 수량(100%)**으로 엑셀 원장을 1줄 완결하며, 구제 적립금으로 전용되거나 보전된 금액을 반영해 `다음투자금` 복리 왜곡 없이 1회 정산합니다.
 - **단일 5분 크론탭 통합 (`1-59/5 * * * *`) 및 썸머타임·조기폐장 자동 대응**: 미국 장 마감 4분 전인 **미국 동부시간(`America/New_York`) 평일 정규장 15시 56분(하절기 19:56 UTC / 04:56 KST, 동절기 20:56 UTC / 05:56 KST) 및 조기폐장일 12시 56분(하절기 01:56 KST, 동절기 02:56 KST) 턴에 일일 매도 2단계 진입 점검 및 일일 매수(떨사)를 1회 실행**하며(`pandas_market_calendars` NYSE 캘린더 우선 조회 + 표준 라이브러리 NYSE 정례 규칙 폴백 + 일일 파일 캐시, 휴장일은 자동 스킵), **2단계(추세추종)에 진입한 차수가 1개 이상 존재하는 경우에 한해서만 5분 간격으로 매도 조건을 상시 감시** (2단계 미진입 시 다음 날 일일 점검까지 매도 감시 스킵)
-- **매매 기록 관리**: 엑셀 시트(`비트겟떨사오팔_매매기록.xlsx`) 및 상태 파일(`bitget_round_state.json`)에 실체결가, 수량, 차수별 단계(stage), 분할익절·구제상계 내역 및 `offset_pool_usdt` 동적 관리 및 텔레그램/구글 시트 실시간 알림
+- **조건부 오사떨팔(Short) 양방향 확장 & D 전략 구제 부스터 (`ENABLE_SHORT_STRATEGY = True`)**:
+  - **가동 범위(`7~13차`) & 히스테리시스 스위치**: 평소 상승·박스권(`0~6차`)에서는 숏을 전면 차단(OFF)하여 롱 단독 수익을 극대화하고, **롱 브레이크 `7차` 이상**(또는 `-12%` 이하 깊은 물림 `3개` 이상, 또는 `41일+` 구제 대기 존재) 진입 시 스위치를 켜며 `4차` 이하로 물림이 해소되면 다시 OFF합니다. 반대로 **`13차` 초과(`14차+`)** 극단 바닥 구간에서는 V자 급반등 방어 및 롱 바닥 매수 재원 보호를 위해 신규 숏 진입을 하드 차단합니다.
+  - **이중 레짐 필터 + 진입 기준**: 일봉 `현재가 < 20MA < 50MA` 완전 역배열(`SHORT_REQUIRE_BEAR_MA_ALIGNMENT = True`) 및 전일비 `> 0%` 상승일(`SHORT_DAILY_DIRECTION_FILTER = True`)에만 당일 시가 대비 `+3.0%`(`SHORT_BUY_RISE_PCT`) OR 전일 종가 대비 `+4.5%`(`SHORT_PREV_CLOSE_RISE_PCT`) 반등 시 최대 `4회`(`SHORT_MAX_ACTIVE_ROUNDS = 4`)까지 실숏으로 진입합니다.
+  - **적극적 구제 부스터 기본형 & 급등 더미 토글**: 기본값 `ENABLE_SHORT_SURGE_DUMMY = False`로 하락장 강한 기술적 반등(`+6%/+8%`)도 놓치지 않고 즉시 실숏 수익을 창출해 41일+ 물린 롱을 빠르게 구제합니다(`True` 전환 시 `급등더미(1/2)` 기록 및 최대 `4회` 실숏 상한에서 제외).
+  - **떨팔 2단계 익절 + V자 반등 2중 안전벨트**: 0~13일 `-3.5%`(`SHORT_SELL_PROFIT_PCT`) 도달 시 `50%` 분할익절 후 잔여 `50%`를 `1h 5MA` 상향 추세추종(`stage=2`)으로 추격(14~19일 본전 `-0.2%`, `20일` 타임컷)하며, 장중 5분 감시 `+15.0%` 역행 하드 손절(`SHORT_STOP_LOSS`)과 일일 점검 `20MA × 1.02` 돌파 레짐 종료 청산(`SHORT_REGIME_EXIT`)으로 V자 반등을 차단합니다. 숏 실현손익은 100%(`SHORT_PROFIT_TO_OFFSET_RATIO = 1.0`) 구제 적립금(`offset_pool_usdt` / `short_contributed_pool_usdt`)으로 직결되며 `다음투자금`을 왜곡하지 않습니다(`SHORT_AFFECT_NEXT_INVEST = False`).
+  - **자금 유지력 3대 안전장치 & 수동 스크립트 연동**: ① 복리 분모 현실화(`ADJ_DIVISOR = 20.0`), ② 숏 투자금 `0.5배`(`SHORT_INVEST_RATIO = 0.5`), ③ 롱 `2차수` 예비금 미만 시 `잔고부족(롱예비금보호)` 더미 숏 자동 전환(`SHORT_RESERVE_LONG_UNITS = 2.0`)으로 롱 바닥 매수 여력을 보호합니다. 수동 스크립트(`manual_buy.py`)도 `--side {long,short}` 및 `--check-only` 오사떨팔 현황 요약을 지원합니다.
+- **매매 기록 관리**: 엑셀 시트(`비트겟떨사오팔_매매기록.xlsx`)에 `포지션`(`LONG`/`SHORT`) 컬럼을 도입하고(기존 `LONG` 100% 하위 호환), 상태 파일(`bitget_round_state.json`)에서 `rounds`(롱 내림차순)와 `short_rounds`(숏 오름차순)를 독립 관리하며 `손익차트`·텔레그램·구글 시트(`side="LONG"|"SHORT"`)를 실시간 동기화합니다.
 
 ### 2단계 추세추종 및 보유일별·구제 상계 설정 변수
 
@@ -60,6 +66,22 @@
 | `CRASH_PREV_CLOSE_DROP_PCT` | `0.080` | 급락 기준 ②: 전일 종가 대비 하락률 임계치 (`-8.0%`, 갭하락 포착용, `0` 이하 비활성) |
 | `CRASH_DUMMY_SKIP_ON_HIGH_DROP` | `False` | `True` 시 40일 고점대비 `-40%` 대폭락 구간에서는 급락 더미 생략 후 즉시 실매수 |
 | `CRASH_DUMMY_SKIP_STAGE2` | `True` | `True` 시 급락 더미는 1차 매도 조건 충족 시 2단계 트레일링 생략 후 즉시 100% 가상 전량 청산 |
+| `ADJ_DIVISOR` | `20.0` | 20분할 기준 복리 투자금 조정률 분모 (`유효수익률 / 20.0`) |
+| `ENABLE_SHORT_STRATEGY` | `True` | 조건부 오사떨팔(Short) 양방향 전략 마스터 토글 (`False` 시 기존 롱 단독 동작) |
+| `SHORT_SWITCH_ON_LONG_ROUNDS` | `7` | 숏 스위치 ON 시작 롱 브레이크 보유 차수 |
+| `SHORT_SWITCH_MAX_LONG_ROUNDS` | `13` | 숏 가동 상한 롱 브레이크 차수 (`> 13차` 구간 신규 숏 하드 차단) |
+| `SHORT_SWITCH_OFF_LONG_ROUNDS` | `4` | 숏 스위치 OFF 해제 롱 브레이크 차수 (물림·구제 해소 동시 충족 시) |
+| `SHORT_REQUIRE_BEAR_MA_ALIGNMENT` | `True` | 숏 진입 시 일봉 `현재가 < 20MA < 50MA` 완전 역배열 필수 필터 |
+| `SHORT_BUY_RISE_PCT` / `SHORT_PREV_CLOSE_RISE_PCT` | `0.030` / `0.045` | 숏 1차 진입 상승 기준 (시가대비 `+3.0%` OR 전일비 `+4.5%`, 전일비 `> 0%` 필수) |
+| `SHORT_MAX_ACTIVE_ROUNDS` | `4` | 숏 최대 동시 보유 상한 (실숏 + 잔고더미 기준, **급등 더미 제외**) |
+| `SHORT_INVEST_RATIO` | `0.5` | 숏 1회 진입 투자금 배수 (롱 기본 투자금의 `50%`) |
+| `SHORT_RESERVE_LONG_UNITS` | `2.0` | 숏 실주문 전 보호할 롱 바닥 매수용 최소 예비금 (`2.0차수`분) |
+| `ENABLE_SHORT_SURGE_DUMMY` | `False` | 숏 급등 더미 토글 (`False`: 적극적 구제 부스터 즉시 실숏 / `True`: `+6%/+8%` 급등더미 방어) |
+| `SHORT_SELL_PROFIT_PCT` | `0.035` | 숏 1단계 목표 수익률 (`-3.5%` 하락 시 `50%` 분할익절 후 `1h 5MA` 추세추종) |
+| `SHORT_HARD_STOP_LOSS_PCT` | `0.15` | 숏 장중 5분 감시 비상 하드 손절 (`진입가 +15.0%` 역행 시 즉시 전량 청산) |
+| `SHORT_REGIME_EXIT_MA_MULT` | `1.02` | 일일 점검 시 `일봉 20MA × 1.02` 돌파 시 하락 레짐 종료 전량 청산 |
+| `SHORT_PROFIT_TO_OFFSET_RATIO` | `1.0` | 물린/구제 롱 존재 시 숏 실현익절의 구제풀 적립 비율 (`100%`) |
+| `SHORT_AFFECT_NEXT_INVEST` | `False` | `False` 시 숏 손익이 롱 기준 투자금(`다음투자금`)을 왜곡하지 않음 |
 
 ---
 
@@ -728,3 +750,20 @@
   - 로컬 `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 정적 구문 검사 통과
   - AST 기반 단위 검증 5개 경계 시나리오 통과 (`cut=38.7988`: 일반 흔들기 `-1.39%` 홀딩, 비상 급락 `-1.82%` 즉시 매도, `0` 비활성, `%` 정규화 `1.8 -> 0.018`, `MA=0` 방어)
   - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 배포 및 원격 구문(`py_compile`)·설정값·크론 로그(`cron.log`) 점검 완료
+
+## [2026-12-18 08:55] 업데이트 이력 (Commit ID: PENDING)
+- **요청 사항**:
+  - 기존 떨사오팔(Long) 전략에 V3 기반 조건부 **오사떨팔(Short)** 양방향 전략을 확장하고, 숏 수익을 41일+ 고가 구제 롱 소각에 연동하는 설계·시뮬레이션 검증 및 구현 (`/ask` → `/apply` → `/git-commit`)
+  - 숏 스위치 가동 범위를 `7~13차`(`SHORT_SWITCH_MAX_LONG_ROUNDS = 13`)로 제한해 극단 바닥 V자 반등 및 롱 매수 재원을 보호하고, 적극적 구제 부스터형(`ENABLE_SHORT_SURGE_DUMMY = False`), 급등 더미 최대 `4회` 상한 제외, 차수 유지력 3대 자금 해법(`ADJ_DIVISOR = 20.0`, `SHORT_INVEST_RATIO = 0.5`, `SHORT_RESERVE_LONG_UNITS = 2.0`) 반영
+- **수정 내용**:
+  - `bitget_Ejftkdhvkf.py`:
+    - 설정 상수 신설 및 자금 배분 동기화: `ADJ_DIVISOR = 20.0` 조정, `ENABLE_SHORT_STRATEGY = True` 및 `SHORT_*` 파라미터 블록(`7~13차` 스위치, `4차` 해제, `20MA/50MA` 역배열, `+3.0%/+4.5%` 상승 진입, 최대 `4회`, `0.5배` 투입, 롱 `2차수` 예비금 보호, `ENABLE_SHORT_SURGE_DUMMY = False`, `-3.5%` 분할익절, `+15%` 하드손절, `20MA × 1.02` 레짐 청산, `SHORT_PROFIT_TO_OFFSET_RATIO = 1.0`, `SHORT_AFFECT_NEXT_INVEST = False`) 추가
+    - Bitget 숏 주문·지표 헬퍼 구현: `place_open_short()`, `place_close_short()`, `extract_daily_ma_alignment()`, `evaluate_short_ma_break()`
+    - 양방향 원장·상태 격리 및 하위 호환: `_norm_position_side()`, 엑셀 `"포지션"` 컬럼(`LONG` 기본값 자동 보정), `_실현손익_시리즈()` 롱·숏 수익률/수수료 부호 분리, `sync_round_state_from_excel()` 롱(매수가 내림차순 `rounds`)·숏(진입가 오름차순 `short_rounds`) 독립 정렬, `has_active_intraday_watch_targets()` 5분 장중 감시 통합
+    - 숏 스위치·급등더미·진입/청산/구제연동 구현: `evaluate_and_update_short_switch()`, `count_active_short_round_breakdown()`(`급등더미` 4회 상한 제외), `가능다음숏차수()`, `숏진입기록()`, `_record_dummy_short_entry()`, `숏청산체크()`, `숏진입체크()`, `매수매도프로세스()` 연결 및 `_sync_bot_state_to_sheet()` 숏 지표 확장
+  - `manual_buy.py`: `--side {long,short}` CLI 옵션 추가, `--check-only` 시 `[오사떨팔(Short) 현황 요약]` 출력, 숏 수동 진입 및 롱 `포지션 == "LONG"` 격리 동기화
+  - 계획서 및 문서: `.plan/2026-12-18_0052_양방향_조건부오사떨팔_확장_및_구제연동_계획서.md`, `README.md` 본문 전략·설정표 및 누적 이력 현행화
+- **검증 결과**:
+  - 로컬 정적 검증: `python -m py_compile bitget_Ejftkdhvkf.py manual_buy.py` 통과 및 `python manual_buy.py --help` (`--side {long,short}`) 출력 확인
+  - 격리 통합 검증 11개 시나리오 전체 통과 (`ALL 11 SCENARIOS PASSED SUCCESSFULLY!`): 하위 호환성, 1~6차 OFF/7차 ON/4차 OFF/정배열 차단, `13차` 초과(`14차`) 하드 차단, `ENABLE_SHORT_SURGE_DUMMY` False/True 전환, 급등더미 `4회` 상한 제외 및 `1~6차` 비충돌 정렬, `0.5배`·`ADJ_DIVISOR=20.0`·`2차수` 예비금 보호 더미 전환, `-3.5%` 50% 분할익절→`1h 5MA` 2단계→45일 롱 구제 상계 및 `다음투자금` 비왜곡, 5분 감시 `+15%` 하드손절(`SHORT_STOP_LOSS`), 일일 `20MA×1.02` 레짐 청산(`SHORT_REGIME_EXIT`), 독립 정렬 및 손익 부호 정합성, `ENABLE_SHORT_STRATEGY=False` 롤백 & `manual_buy.py --side short` 연동
+  - EC2 실서버(`/var/autobot/bitget_Ejftkdhvkf/`) 파일 배포 및 원격 구문(`python3 -m py_compile`)·설정값·크론 로그 점검 완료
